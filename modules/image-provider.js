@@ -1,18 +1,27 @@
 /**
- * st-novel-reader: Exact STBaiBaiImage API v1 Integration & Background Queue
+ * st-novel-reader: st-chatu8 (damoshen123/st-chatu8) Event-Driven Integration
  *
- * Removed legacy fuzzy plugin probes / slash-command auto-guessing.
- * Supported channels:
- *  1. Official `globalThis.STBaiBaiImage` Public API v1 (`apiVersion === 1`):
- *     - `getBackendStatus()` (uses exact `configured`, `backend`, `model`, `supportsCharacters`, `reason`)
- *     - `getCharacters({ floor? })` (read-only; `scope === 'global'` treated as locked)
- *     - `generate(request, { signal, onProgress })` (exact v1 shape, NO flattening, NO artist/quality append)
- *     - `subscribe(listener)` + `window 'st-baibai-image:ready'` event
- *     - Strict `error.code` handling: `aborted | not_configured | invalid_args | rate_limited | backend_error`
- *  2. Explicitly registered adapters via `globalThis.STNovelReader.registerImageProvider()`.
- *  3. Optional manual custom slash command templates (`custom:single` / `custom:chapter`, Advanced fallback only).
+ * Drives st-chatu8 natively via SillyTavern `eventSource` without modifying a
+ * single line of st-chatu8's source code:
+ *  - Read preset / jailbreak / triggers:
+ *      `ch-llm-image-gen-get-prompt-request` -> `ch-llm-image-gen-get-prompt-response`
+ *  - Generate tags using st-chatu8's own LLM channel (with queue & retries):
+ *      `ch-llm-image-gen-request` -> `ch-llm-image-gen-response`
+ *  - Modify existing tags using st-chatu8's tag-modify channel:
+ *      `ch-llm-tag-modify-get-prompt-request` -> `ch-llm-tag-modify-get-prompt-response`
+ *      `ch-llm-tag-modify-request` -> `ch-llm-tag-modify-response`
+ *  - Render image using whichever backend is active in st-chatu8
+ *    (NovelAI incl. V5/4.5, ComfyUI, SD, Banana, RunningHub):
+ *      `generate-image-request` -> `generate-image-response`
+ *  - Native task cancellation:
+ *      `st_chatu8_cancel_llm_request_by_id`, `st_chatu8_cancel_task`,
+ *      `st_chatu8_cancel_novelai_task`, `st_chatu8_cancel_comfyui_task`,
+ *      `st_chatu8_cancel_banana_task`, `st_chatu8_cancel_runninghub_task`
  *
- * Original novel prose (`message.mes`) is NEVER modified.
+ * Also supports explicitly registered JS providers via `registerImageProvider()`
+ * and optional manual custom slash command fallback (`custom:single` / `custom:chapter`).
+ *
+ * Original novel prose (`message.mes`) is NEVER altered destructively.
  */
 
 import {
@@ -27,28 +36,42 @@ import {
   deleteMediaAsset,
   ensureBookMetadata,
   ensureExtensionSettings,
+  getEventTypes,
+  getExtensionSettingsRoot,
   getMediaAsset,
   getSTContext,
   saveCurrentChat,
   saveMediaAsset,
 } from './storage.js';
 
-export const BAIBAI_PROVIDER_ID = 'baibai-v1';
+export const CHATU8_EXTENSION_KEY = 'st-chatu8';
+export const CHATU8_PROVIDER_ID = 'st-chatu8';
 
-const BAIBAI_ERROR_LABELS = {
-  aborted: '已取消生图',
-  not_configured: '柏宝绘后端未配置完成',
-  invalid_args: '传给柏宝绘的参数不合法',
-  rate_limited: '柏宝绘触发限流，已暂停自动队列',
-  backend_error: '柏宝绘出图后端报错',
+export const CHATU8_EVENTS = {
+  GENERATE_IMAGE_REQUEST: 'generate-image-request',
+  GENERATE_IMAGE_RESPONSE: 'generate-image-response',
+  LLM_IMAGE_GEN_GET_PROMPT_REQUEST: 'ch-llm-image-gen-get-prompt-request',
+  LLM_IMAGE_GEN_GET_PROMPT_RESPONSE: 'ch-llm-image-gen-get-prompt-response',
+  LLM_IMAGE_GEN_REQUEST: 'ch-llm-image-gen-request',
+  LLM_IMAGE_GEN_RESPONSE: 'ch-llm-image-gen-response',
+  LLM_TAG_MODIFY_GET_PROMPT_REQUEST: 'ch-llm-tag-modify-get-prompt-request',
+  LLM_TAG_MODIFY_GET_PROMPT_RESPONSE: 'ch-llm-tag-modify-get-prompt-response',
+  LLM_TAG_MODIFY_REQUEST: 'ch-llm-tag-modify-request',
+  LLM_TAG_MODIFY_RESPONSE: 'ch-llm-tag-modify-response',
+  CANCEL_LLM_BY_ID: 'st_chatu8_cancel_llm_request_by_id',
+  CANCEL_TASK: 'st_chatu8_cancel_task',
+  CANCEL_NOVELAI: 'st_chatu8_cancel_novelai_task',
+  CANCEL_COMFYUI: 'st_chatu8_cancel_comfyui_task',
+  CANCEL_BANANA: 'st_chatu8_cancel_banana_task',
+  CANCEL_RUNNINGHUB: 'st_chatu8_cancel_runninghub_task',
 };
 
-const BAIBAI_PHASE_LABELS = {
-  queued: '柏宝绘队列等待中',
-  generating: '柏宝绘正在出图',
-  'queued-remote': '远端生图服务排队中',
-  retrying: '触发限流重试中',
-  saving: '正在写入柏宝绘图库',
+const BACKEND_LABELS = {
+  novelai: 'NovelAI',
+  comfyui: 'ComfyUI',
+  sd: 'SD WebUI',
+  banana: 'Banana',
+  runninghub: 'RunningHub',
 };
 
 const registeredProviders = new Map();
@@ -57,228 +80,383 @@ const activeDedupKeys = new Set();
 let queueRunning = false;
 let queuePausedUntil = 0;
 let queueResumeTimer = null;
+let chatu8ListenerBound = false;
 
-let baiBaiReadyBound = false;
-let baiBaiUnsubscribe = null;
-let baiBaiRevision = 0;
-
-/* -------------------------------------------------------------------------- */
-/* STBaiBaiImage API v1 Lifecycle & Event Subscription                        */
-/* -------------------------------------------------------------------------- */
-
-export function getBaiBaiApi() {
-  const api = globalThis.STBaiBaiImage;
-  if (!api || typeof api !== 'object') return null;
-  if (api.apiVersion !== 1) return null;
-  if (typeof api.generate !== 'function') return null;
-  return api;
+function makeRequestId(prefix = 'stnr') {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function attachBaiBaiSubscription() {
-  const api = getBaiBaiApi();
-  if (!api) return;
-  if (typeof api.subscribe === 'function' && !baiBaiUnsubscribe) {
+/* -------------------------------------------------------------------------- */
+/* st-chatu8 Detection & Event Helpers                                        */
+/* -------------------------------------------------------------------------- */
+
+export function getChatu8EventSource(ctx = getSTContext()) {
+  const es = ctx?.eventSource || globalThis.eventSource || null;
+  if (!es || typeof es.on !== 'function' || typeof es.emit !== 'function') return null;
+  return es;
+}
+
+export function getChatu8Settings(ctx = getSTContext()) {
+  const root = getExtensionSettingsRoot(ctx);
+  if (!root) return null;
+  const s = root[CHATU8_EXTENSION_KEY];
+  return s && typeof s === 'object' ? s : null;
+}
+
+export function isChatu8Installed(ctx = getSTContext()) {
+  return Boolean(getChatu8Settings(ctx));
+}
+
+export function isChatu8Enabled(ctx = getSTContext()) {
+  const s = getChatu8Settings(ctx);
+  if (!s) return false;
+  return s.scriptEnabled === true || s.scriptEnabled === 'true';
+}
+
+export function getChatu8ActiveBackend(ctx = getSTContext()) {
+  const s = getChatu8Settings(ctx);
+  const mode = String(s?.mode || '').trim().toLowerCase();
+  return mode || 'unknown';
+}
+
+export function getChatu8TagDelimiters(ctx = getSTContext()) {
+  const reader = ensureExtensionSettings(ctx).reader;
+  const s = getChatu8Settings(ctx);
+  const startTag = String(reader.chatu8StartTag || s?.startTag || 'image###').trim() || 'image###';
+  const endTag = String(reader.chatu8EndTag || s?.endTag || '###').trim() || '###';
+  return { startTag, endTag };
+}
+
+export function getChatu8PresetSummary(ctx = getSTContext()) {
+  const s = getChatu8Settings(ctx);
+  if (!s) return '';
+  const typeCfg = s.llm_request_type_configs?.image_gen || s.llm_request_type_configs?.IMAGE_GEN || null;
+  const profileName = String(typeCfg?.context_profile || '').trim();
+  const apiName = String(typeCfg?.api_profile || '').trim();
+  const parts = [];
+  if (profileName) parts.push(`预设: ${profileName}`);
+  if (apiName) parts.push(`渠道: ${apiName}`);
+  return parts.join(' · ');
+}
+
+export function initChatu8Listener() {
+  if (chatu8ListenerBound) return;
+  const ctx = getSTContext();
+  const es = getChatu8EventSource(ctx);
+  if (!es) return;
+  chatu8ListenerBound = true;
+
+  const events = getEventTypes(ctx);
+  const notify = () => emit('providers:changed', { id: CHATU8_PROVIDER_ID, notice: { type: 'settings' } });
+  if (events.APP_READY) es.on(events.APP_READY, notify);
+  if (events.SETTINGS_UPDATED) es.on(events.SETTINGS_UPDATED, notify);
+
+  if (isChatu8Installed(ctx)) {
+    const enabled = isChatu8Enabled(ctx);
+    const mode = getChatu8ActiveBackend(ctx);
+    logInfo('st-chatu8', `已检测到 st-chatu8（${enabled ? `已启用 · 后端 ${BACKEND_LABELS[mode] || mode}` : '未开启 scriptEnabled'}）`);
+  }
+}
+
+function removeEventListenerSafe(es, eventName, handler) {
+  if (!es) return;
+  if (typeof es.removeListener === 'function') {
+    es.removeListener(eventName, handler);
+  } else if (typeof es.off === 'function') {
+    es.off(eventName, handler);
+  }
+}
+
+function emitCancelImageTask(es, taskId, backend) {
+  if (!es || !taskId) return;
+  try {
+    es.emit(CHATU8_EVENTS.CANCEL_TASK, { taskId });
+    if (backend === 'novelai') es.emit(CHATU8_EVENTS.CANCEL_NOVELAI, { taskId });
+    else if (backend === 'comfyui') es.emit(CHATU8_EVENTS.CANCEL_COMFYUI, { taskId });
+    else if (backend === 'banana') es.emit(CHATU8_EVENTS.CANCEL_BANANA, { taskId });
+    else if (backend === 'runninghub') es.emit(CHATU8_EVENTS.CANCEL_RUNNINGHUB, { taskId });
+  } catch {
+    // Non-fatal
+  }
+}
+
+function awaitChatu8Event({
+  requestEvent,
+  responseEvent,
+  payload,
+  timeoutMs = 120000,
+  signal = null,
+  onAbort = null,
+  timeoutLabel = 'st-chatu8 请求超时',
+  ctx = getSTContext(),
+}) {
+  const es = getChatu8EventSource(ctx);
+  if (!es) {
+    return Promise.reject(Object.assign(new Error('当前不在 SillyTavern 环境中，无法通信。'), { code: 'not_configured' }));
+  }
+  if (!isChatu8Installed(ctx)) {
+    return Promise.reject(Object.assign(new Error('未检测到 st-chatu8 插件，请先安装 damoshen123/st-chatu8。'), { code: 'not_configured' }));
+  }
+  if (!isChatu8Enabled(ctx)) {
+    return Promise.reject(Object.assign(new Error('请先在 SillyTavern 中开启 st-chatu8 总开关（scriptEnabled）。'), { code: 'not_configured' }));
+  }
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('已取消'), { code: 'aborted' }));
+  }
+
+  const requestId = payload?.id || makeRequestId('chatu8');
+  const fullPayload = { ...payload, id: requestId };
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      removeEventListenerSafe(es, responseEvent, onResponse);
+      if (signal) signal.removeEventListener('abort', handleAbort);
+    };
+
+    const handleAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        onAbort?.(es, requestId);
+      } catch {
+        // ignore
+      }
+      reject(Object.assign(new Error('已取消'), { code: 'aborted' }));
+    };
+
+    const onResponse = (data) => {
+      if (!data || data.id !== requestId || settled) return;
+      settled = true;
+      cleanup();
+      resolve(data);
+    };
+
+    es.on(responseEvent, onResponse);
+    if (signal) signal.addEventListener('abort', handleAbort, { once: true });
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        onAbort?.(es, requestId, 'timeout');
+      } catch {
+        // ignore
+      }
+      reject(Object.assign(new Error(timeoutLabel), { code: 'timeout' }));
+    }, timeoutMs);
+
     try {
-      baiBaiUnsubscribe = api.subscribe((notice) => {
-        if (typeof notice?.revision === 'number') baiBaiRevision = notice.revision;
-        logDebug('柏宝绘', `收到状态通知: ${notice?.type || 'changed'} (rev=${notice?.revision ?? '?'})`);
-        emit('providers:changed', {
-          id: BAIBAI_PROVIDER_ID,
-          notice: notice || { type: 'changed' },
-        });
-      });
+      es.emit(requestEvent, fullPayload);
     } catch (err) {
-      logWarn('柏宝绘', `订阅事件失败: ${err?.message || String(err)}`);
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(Object.assign(new Error(`发送事件 ${requestEvent} 失败：${err?.message || String(err)}`), { code: 'backend_error' }));
+      }
     }
-  }
-}
-
-export function initBaiBaiListener() {
-  if (typeof window === 'undefined' || baiBaiReadyBound) return;
-  baiBaiReadyBound = true;
-
-  if (getBaiBaiApi()) {
-    attachBaiBaiSubscription();
-    logInfo('柏宝绘', `检测到 STBaiBaiImage API v1 (插件版本 ${getBaiBaiApi().pluginVersion || 'unknown'})`);
-  }
-
-  window.addEventListener('st-baibai-image:ready', () => {
-    const api = getBaiBaiApi();
-    if (!api) return;
-    attachBaiBaiSubscription();
-    logInfo('柏宝绘', `柏宝绘已就绪 (API v${api.apiVersion} · 插件 v${api.pluginVersion || 'unknown'})`);
-    emit('providers:changed', { id: BAIBAI_PROVIDER_ID, notice: { type: 'ready' } });
   });
 }
 
-export function getBaiBaiRevision() {
-  return baiBaiRevision;
+/* -------------------------------------------------------------------------- */
+/* st-chatu8 Prompt / LLM Event Wrappers                                      */
+/* -------------------------------------------------------------------------- */
+
+export async function fetchChatu8ImageGenPrompt({ timeoutMs = 10000, signal = null } = {}, ctx = getSTContext()) {
+  const data = await awaitChatu8Event({
+    requestEvent: CHATU8_EVENTS.LLM_IMAGE_GEN_GET_PROMPT_REQUEST,
+    responseEvent: CHATU8_EVENTS.LLM_IMAGE_GEN_GET_PROMPT_RESPONSE,
+    payload: { id: makeRequestId('chatu8_gp') },
+    timeoutMs,
+    signal,
+    timeoutLabel: '读取 st-chatu8 预设超时（请确认已启用 st-chatu8）',
+    ctx,
+  });
+  return data?.prompt ?? [];
 }
 
-function formatBaiBaiProgress(p) {
-  if (!p || typeof p !== 'object') return typeof p === 'string' ? p : '处理中…';
-  const base = BAIBAI_PHASE_LABELS[p.phase] || p.phase || '处理中…';
-  if (p.phase === 'queued' && typeof p.ahead === 'number' && p.ahead > 0) {
-    return `${base}（前方 ${p.ahead} 张）`;
+export async function runChatu8LLMImageGen(promptMessagesOrText, { timeoutMs = 300000, signal = null } = {}, ctx = getSTContext()) {
+  const requestId = makeRequestId('chatu8_llm');
+  const data = await awaitChatu8Event({
+    requestEvent: CHATU8_EVENTS.LLM_IMAGE_GEN_REQUEST,
+    responseEvent: CHATU8_EVENTS.LLM_IMAGE_GEN_RESPONSE,
+    payload: { id: requestId, prompt: promptMessagesOrText },
+    timeoutMs,
+    signal,
+    timeoutLabel: 'st-chatu8 LLM 生词超时',
+    onAbort: (es, id, reason = 'user') => {
+      es.emit(CHATU8_EVENTS.CANCEL_LLM_BY_ID, { id, reason });
+    },
+    ctx,
+  });
+  if (!data?.success) {
+    if (data?.error?.name === 'AbortError') {
+      throw Object.assign(new Error(data.error.message || '已取消生成 tag'), { code: 'aborted' });
+    }
+    const msg = data?.error?.message || data?.result || 'st-chatu8 LLM 生成 tag 失败';
+    throw Object.assign(new Error(String(msg)), { code: 'backend_error' });
   }
-  if (p.phase === 'retrying' && p.attempt && p.max) {
-    return `${base}（${p.attempt}/${p.max}）`;
+  return { result: String(data.result || ''), testMode: Boolean(data.testMode) };
+}
+
+export async function fetchChatu8TagModifyPrompt({ timeoutMs = 10000, signal = null } = {}, ctx = getSTContext()) {
+  const data = await awaitChatu8Event({
+    requestEvent: CHATU8_EVENTS.LLM_TAG_MODIFY_GET_PROMPT_REQUEST,
+    responseEvent: CHATU8_EVENTS.LLM_TAG_MODIFY_GET_PROMPT_RESPONSE,
+    payload: { id: makeRequestId('chatu8_mp') },
+    timeoutMs,
+    signal,
+    timeoutLabel: '读取 st-chatu8 改词预设超时',
+    ctx,
+  });
+  return data?.prompt ?? [];
+}
+
+export async function runChatu8TagModify(promptMessagesOrText, { timeoutMs = 300000, signal = null } = {}, ctx = getSTContext()) {
+  const requestId = makeRequestId('chatu8_mod');
+  const data = await awaitChatu8Event({
+    requestEvent: CHATU8_EVENTS.LLM_TAG_MODIFY_REQUEST,
+    responseEvent: CHATU8_EVENTS.LLM_TAG_MODIFY_RESPONSE,
+    payload: { id: requestId, prompt: promptMessagesOrText },
+    timeoutMs,
+    signal,
+    timeoutLabel: 'st-chatu8 改词超时',
+    onAbort: (es, id, reason = 'user') => {
+      es.emit(CHATU8_EVENTS.CANCEL_LLM_BY_ID, { id, reason });
+    },
+    ctx,
+  });
+  if (!data?.success) {
+    if (data?.error?.name === 'AbortError') {
+      throw Object.assign(new Error(data.error.message || '已取消改词'), { code: 'aborted' });
+    }
+    const msg = data?.error?.message || data?.result || 'st-chatu8 改词失败';
+    throw Object.assign(new Error(String(msg)), { code: 'backend_error' });
   }
-  return base;
+  return { result: String(data.result || ''), testMode: Boolean(data.testMode) };
 }
 
-function wrapBaiBaiError(err) {
-  const code = typeof err?.code === 'string' ? err.code : 'backend_error';
-  const hint = BAIBAI_ERROR_LABELS[code] || '柏宝绘调用失败';
-  const rawMsg = err?.message ? String(err.message) : '';
-  const wrapped = new Error(rawMsg ? `${hint}：${rawMsg}` : hint);
-  wrapped.code = code;
-  wrapped.cause = err;
-  return wrapped;
+/* -------------------------------------------------------------------------- */
+/* st-chatu8 Image Adapter                                                    */
+/* -------------------------------------------------------------------------- */
+
+function sizeToDimensions(size) {
+  if (size === 'portrait') return { width: 832, height: 1216 };
+  if (size === 'landscape') return { width: 1216, height: 832 };
+  return {};
 }
 
-function createBaiBaiAdapter() {
+function createChatu8Adapter() {
   return {
-    id: BAIBAI_PROVIDER_ID,
-    name: '柏宝绘（STBaiBaiImage API v1）',
-    kind: 'baibai-v1',
-    version: 'api-v1',
-    isBaiBaiV1: true,
-    isAvailable: () => Boolean(getBaiBaiApi()),
-    async getStatus() {
-      const api = getBaiBaiApi();
-      if (!api) {
+    id: CHATU8_PROVIDER_ID,
+    name: 'st-chatu8（智绘姬）',
+    kind: 'st-chatu8',
+    version: 'event-bus',
+    isChatu8: true,
+    isAvailable: (ctx = getSTContext()) => isChatu8Installed(ctx) && isChatu8Enabled(ctx),
+    async getStatus(ctx = getSTContext()) {
+      if (!isChatu8Installed(ctx)) {
         return {
           available: false,
           ready: false,
           configured: false,
           backend: null,
-          model: '',
-          supportsCharacters: false,
-          label: '未检测到柏宝绘 API v1（globalThis.STBaiBaiImage）',
+          label: '未检测到 st-chatu8（请先安装 damoshen123/st-chatu8）',
         };
       }
-      attachBaiBaiSubscription();
-      if (typeof api.getBackendStatus !== 'function') {
+      const enabled = isChatu8Enabled(ctx);
+      const backend = getChatu8ActiveBackend(ctx);
+      const backendLabel = BACKEND_LABELS[backend] || backend;
+      const presetHint = getChatu8PresetSummary(ctx);
+      if (!enabled) {
         return {
-          available: true,
-          ready: true,
-          configured: true,
-          backend: 'unknown',
-          model: '',
-          supportsCharacters: false,
-          label: `柏宝绘 API v1 已连接（v${api.pluginVersion || '?'}）`,
-        };
-      }
-      try {
-        const s = await api.getBackendStatus();
-        const configured = Boolean(s?.configured);
-        const backend = s?.backend || 'unknown';
-        const model = s?.model || '';
-        const supportsCharacters = Boolean(s?.supportsCharacters);
-        const reason = String(s?.reason || '').trim();
-        const backendText = backend === 'nai' ? 'NovelAI' : backend === 'comfyui' ? 'ComfyUI' : backend;
-        const charText = supportsCharacters ? '支持多角色' : '不支持多角色';
-        const label = configured
-          ? `已连接 · ${backendText}${model ? ` (${model})` : ''} · ${charText}`
-          : `未配置 · ${backendText}${reason ? `：${reason}` : '（请先在柏宝绘内完成配置）'}`;
-        return {
-          available: true,
-          ready: configured,
-          configured,
-          backend,
-          model,
-          supportsCharacters,
-          reason,
-          pluginVersion: api.pluginVersion || '',
-          label,
-        };
-      } catch (err) {
-        return {
-          available: true,
+          available: false,
           ready: false,
           configured: false,
-          backend: null,
-          model: '',
-          supportsCharacters: false,
-          label: `读取柏宝绘状态失败：${err?.message || String(err)}`,
+          backend,
+          label: `检测到 st-chatu8（后端：${backendLabel}），但总开关未开启（请在插件内开启 scriptEnabled）`,
         };
       }
-    },
-    async getCharacters(opts = {}) {
-      const api = getBaiBaiApi();
-      if (!api || typeof api.getCharacters !== 'function') return [];
-      try {
-        const res = await api.getCharacters(opts?.floor !== undefined ? { floor: opts.floor } : undefined);
-        if (typeof res?.revision === 'number') baiBaiRevision = res.revision;
-        return Array.isArray(res?.characters) ? res.characters : [];
-      } catch (err) {
-        logWarn('角色库', `读取柏宝绘角色库失败: ${err?.message || String(err)}`);
-        return [];
-      }
-    },
-    async generate(request, options = {}) {
-      const api = getBaiBaiApi();
-      if (!api) {
-        const e = new Error('未检测到柏宝绘 API v1。');
-        e.code = 'not_configured';
-        throw e;
-      }
-
-      // Build exact API v1 payload (NEVER append style presets/artist tags; NEVER flatten characters)
-      const payload = {
-        prompt: String(request.prompt || '').trim(),
+      return {
+        available: true,
+        ready: true,
+        configured: true,
+        backend,
+        label: `已连接 st-chatu8 · 后端 ${backendLabel}${presetHint ? ` · ${presetHint}` : ''}`,
       };
-      if (request.nl && String(request.nl).trim()) payload.nl = String(request.nl).trim();
-      if (request.negative && String(request.negative).trim()) payload.negative = String(request.negative).trim();
-      if (Array.isArray(request.characters) && request.characters.length > 0) {
-        payload.characters = request.characters
-          .filter((c) => c && c.name && c.tag)
-          .map((c) => ({
-            name: String(c.name).trim(),
-            tag: String(c.tag).trim(),
-            ...(c.nl && String(c.nl).trim() ? { nl: String(c.nl).trim() } : {}),
-          }));
+    },
+    async generate(request, options = {}, ctx = getSTContext()) {
+      const prompt = String(request.prompt || '').trim();
+      if (!prompt) {
+        throw Object.assign(new Error('生图提示词不能为空。'), { code: 'invalid_args' });
       }
-      if (request.size === 'portrait' || request.size === 'landscape') payload.size = request.size;
-      if (typeof request.seed === 'number' && Number.isFinite(request.seed)) payload.seed = request.seed;
-      payload.save = request.save !== false;
-      if (request.character && String(request.character).trim()) {
-        payload.character = String(request.character).trim();
+      const backend = getChatu8ActiveBackend(ctx);
+      const requestId = makeRequestId('chatu8_img');
+      const payload = { id: requestId, prompt };
+
+      if (request.negative && String(request.negative).trim()) {
+        payload.negative_prompt = String(request.negative).trim();
+      }
+      if (request.change && String(request.change).trim()) {
+        payload.change = String(request.change).trim();
+      }
+      // Only override dimensions when user explicitly locked portrait/landscape
+      if (request.lockDimensions && (request.size === 'portrait' || request.size === 'landscape')) {
+        Object.assign(payload, sizeToDimensions(request.size));
       }
 
-      logInfo('柏宝绘', `调用 generate()`, {
-        size: payload.size || 'auto',
-        chars: payload.characters?.length || 0,
-        hasNl: Boolean(payload.nl),
-        save: payload.save,
-        character: payload.character || '',
+      logInfo('st-chatu8', `发送 generate-image-request (${BACKEND_LABELS[backend] || backend})`, {
+        id: requestId,
+        width: payload.width || 'default',
+        height: payload.height || 'default',
+      });
+      options.onProgress?.(`st-chatu8（${BACKEND_LABELS[backend] || backend}）正在出图…`, { phase: 'generating' });
+
+      const data = await awaitChatu8Event({
+        requestEvent: CHATU8_EVENTS.GENERATE_IMAGE_REQUEST,
+        responseEvent: CHATU8_EVENTS.GENERATE_IMAGE_RESPONSE,
+        payload,
+        timeoutMs: 240000,
+        signal: options.signal,
+        timeoutLabel: 'st-chatu8 出图超时',
+        onAbort: (es, id) => emitCancelImageTask(es, id, backend),
+        ctx,
       });
 
-      const apiOpts = {};
-      if (options.signal) apiOpts.signal = options.signal;
-      if (typeof options.onProgress === 'function') {
-        apiOpts.onProgress = (p) => {
-          const text = formatBaiBaiProgress(p);
-          logDebug('柏宝绘', `进度: ${text}`, p);
-          options.onProgress(text, p);
-        };
+      if (!data?.success) {
+        if (data?.cancelled) {
+          throw Object.assign(new Error(data.error || '已取消生图'), { code: 'aborted' });
+        }
+        const rawErr = String(data?.error || 'st-chatu8 出图失败');
+        const isRateLimit = /429|rate[\s_-]?limit|限流|too many requests/i.test(rawErr);
+        throw Object.assign(new Error(rawErr), { code: isRateLimit ? 'rate_limited' : 'backend_error' });
       }
 
-      try {
-        const res = await api.generate(payload, apiOpts);
-        logInfo('柏宝绘', `出图完成`, {
-          backend: res?.backend,
-          seed: res?.seed,
-          charactersApplied: res?.charactersApplied,
-          savedPath: res?.path || null,
-        });
-        return res;
-      } catch (err) {
-        const wrapped = wrapBaiBaiError(err);
-        logError('柏宝绘', wrapped.message, { code: wrapped.code });
-        throw wrapped;
+      const imageData = data.imageData;
+      if (!imageData) {
+        throw Object.assign(new Error('st-chatu8 返回成功但未包含 imageData。'), { code: 'backend_error' });
       }
+
+      logInfo('st-chatu8', '出图完成', {
+        id: requestId,
+        backend,
+        isVideo: Boolean(data.isVideo),
+        format: data.format || 'image',
+      });
+
+      return {
+        imageData,
+        prompt: data.prompt || prompt,
+        change: data.change || '',
+        isVideo: Boolean(data.isVideo),
+        format: data.format || 'image',
+        backend,
+      };
     },
   };
 }
@@ -350,7 +528,7 @@ export function extractImageUrlsFromAny(input) {
       for (const k of ['images', 'urls', 'dataUrls', 'results', 'outputs', 'media']) {
         if (Array.isArray(val[k])) walk(val[k], depth + 1);
       }
-      for (const k of ['dataUrl', 'image', 'url', 'src', 'img', 'pipe']) {
+      for (const k of ['dataUrl', 'imageData', 'image', 'url', 'src', 'img', 'pipe']) {
         if (val[k]) walk(val[k], depth + 1);
       }
       if (val.result && typeof val.result === 'object') walk(val.result, depth + 1);
@@ -430,7 +608,7 @@ function createCustomSlashAdapter(channel) {
     name: isChapter ? '自定义整章斜杠命令（兜底）' : '自定义单图斜杠命令（兜底）',
     kind: 'custom-slash',
     version: 'custom',
-    isBaiBaiV1: false,
+    isChatu8: false,
     isAvailable: (ctx = getSTContext()) => {
       const s = ensureExtensionSettings(ctx).reader;
       const tpl = isChapter ? s.customChapterCommand : s.customSingleCommand;
@@ -440,11 +618,8 @@ function createCustomSlashAdapter(channel) {
       const s = ensureExtensionSettings(ctx).reader;
       const tpl = String((isChapter ? s.customChapterCommand : s.customSingleCommand) || '').trim();
       return tpl
-        ? { available: true, ready: true, configured: true, backend: 'custom-slash', supportsCharacters: false, label: `自定义命令兜底：${tpl}` }
-        : { available: false, ready: false, configured: false, backend: 'custom-slash', supportsCharacters: false, label: '未填写自定义斜杠命令模板' };
-    },
-    async getCharacters() {
-      return [];
+        ? { available: true, ready: true, configured: true, backend: 'custom-slash', label: `自定义命令兜底：${tpl}` }
+        : { available: false, ready: false, configured: false, backend: 'custom-slash', label: '未填写自定义斜杠命令模板' };
     },
     async generate(request, _options = {}, ctx = getSTContext()) {
       const s = ensureExtensionSettings(ctx).reader;
@@ -455,16 +630,13 @@ function createCustomSlashAdapter(channel) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Clean Provider Registry (NO fuzzy global guessing)                         */
+/* Provider Registry                                                          */
 /* -------------------------------------------------------------------------- */
 
 function collectProviders() {
-  const list = [];
-  if (getBaiBaiApi()) {
-    list.push(createBaiBaiAdapter());
-  }
+  const list = [createChatu8Adapter()];
   for (const p of registeredProviders.values()) {
-    list.push({ kind: 'js-api', isBaiBaiV1: false, ...p });
+    list.push({ kind: 'js-api', isChatu8: false, ...p });
   }
   list.push(createCustomSlashAdapter('single'));
   list.push(createCustomSlashAdapter('chapter'));
@@ -495,7 +667,7 @@ export function getAvailableImageProviders(ctx = getSTContext()) {
     name: p.name || p.id,
     kind: p.kind || 'js-api',
     version: p.version || '1.0',
-    isBaiBaiV1: Boolean(p.isBaiBaiV1),
+    isChatu8: Boolean(p.isChatu8),
     available: typeof p.isAvailable === 'function' ? Boolean(p.isAvailable(ctx)) : true,
   }));
 }
@@ -503,7 +675,9 @@ export function getAvailableImageProviders(ctx = getSTContext()) {
 export function getProviderInventory(ctx = getSTContext()) {
   const providers = getAvailableImageProviders(ctx);
   return {
-    baiBaiDetected: Boolean(getBaiBaiApi()),
+    chatu8Installed: isChatu8Installed(ctx),
+    chatu8Enabled: isChatu8Enabled(ctx),
+    chatu8Backend: getChatu8ActiveBackend(ctx),
     registeredCount: registeredProviders.size,
     allSlashCommands: listAllSlashCommands(ctx),
     providers,
@@ -526,15 +700,12 @@ export function resolveActiveImageProvider(preferredId = null, ctx = getSTContex
       if (typeof picked.isAvailable === 'function' && !picked.isAvailable(ctx)) return null;
       return picked;
     }
-    // Custom slash commands are explicit; if unconfigured, do not silently fall back
     if (pref === 'custom:single' || pref === 'custom:chapter') return null;
-    // Stale legacy adapter ID from before exact API v1 refactor — fall back safely to 'auto'
-    logWarn('生图通道', `旧的通道 ID "${pref}" 已失效，自动切回 auto（柏宝绘 API v1）`);
+    logWarn('生图通道', `旧的通道 ID "${pref}" 已失效，自动切回 auto（st-chatu8）`);
   }
 
-  // 'auto': prefer exact STBaiBaiImage API v1, then explicitly registered providers; never silently fall back to slash
   const usable = all.filter((p) => p.kind !== 'custom-slash' && (typeof p.isAvailable !== 'function' || p.isAvailable(ctx)));
-  return usable.find((p) => p.id === BAIBAI_PROVIDER_ID) || usable[0] || null;
+  return usable.find((p) => p.id === CHATU8_PROVIDER_ID) || usable[0] || null;
 }
 
 export async function getActiveProviderStatus(preferredId = null, ctx = getSTContext(), channel = 'single') {
@@ -550,21 +721,25 @@ export async function getActiveProviderStatus(preferredId = null, ctx = getSTCon
 
   const provider = resolveActiveImageProvider(pref, ctx, channel);
   if (!provider) {
-    const label =
-      pref === 'custom:single' || pref === 'custom:chapter'
-        ? '请先在「设置 → 高级」填写自定义斜杠命令模板'
-        : pref === BAIBAI_PROVIDER_ID
-          ? '未检测到柏宝绘 API v1（STBaiBaiImage）'
-          : '未检测到柏宝绘 API v1（可在「高级」里配置自定义斜杠命令兜底）';
+    if (pref === 'custom:single' || pref === 'custom:chapter') {
+      return {
+        available: false,
+        ready: false,
+        configured: false,
+        backend: null,
+        providerId: pref,
+        providerName: '未配置',
+        label: '请先在「设置 → 高级」填写自定义斜杠命令模板',
+      };
+    }
+    // Always report live st-chatu8 diagnostic status if installed-but-disabled or missing
+    const chatu8Status = await createChatu8Adapter().getStatus(ctx);
     return {
-      available: false,
-      ready: false,
-      configured: false,
-      supportsCharacters: false,
-      backend: null,
+      ...chatu8Status,
       providerId: pref,
-      providerName: '未连接',
-      label,
+      providerName: 'st-chatu8',
+      kind: 'st-chatu8',
+      isChatu8: true,
     };
   }
 
@@ -579,72 +754,69 @@ export async function getActiveProviderStatus(preferredId = null, ctx = getSTCon
     providerId: provider.id,
     providerName: provider.name || provider.id,
     kind: provider.kind || 'js-api',
-    isBaiBaiV1: Boolean(provider.isBaiBaiV1),
+    isChatu8: Boolean(provider.isChatu8),
   };
 }
 
-export async function getActiveProviderCharacters(preferredId = null, ctx = getSTContext(), channel = 'single') {
-  const provider = resolveActiveImageProvider(preferredId, ctx, channel);
-  if (!provider || typeof provider.getCharacters !== 'function') return [];
-  try {
-    const list = await provider.getCharacters(ctx);
-    return Array.isArray(list) ? list : [];
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Only used for custom slash-command fallback (NEVER for STBaiBaiImage API v1).
- */
 export function applyStylePresetToPrompt(prompt, stylePresetId, ctx = getSTContext()) {
   const base = String(prompt || '').trim();
   if (!stylePresetId || stylePresetId === 'none') return base;
   const presets = ensureExtensionSettings(ctx).reader.stylePresets || [];
   const found = presets.find((p) => p.id === stylePresetId);
   if (!found || !String(found.suffix || '').trim()) return base;
-  return base ? `${base}\n\n${found.suffix.trim()}` : found.suffix.trim();
+  return base ? `${base}, ${found.suffix.trim()}` : found.suffix.trim();
 }
 
 /* -------------------------------------------------------------------------- */
-/* Generation & Persistence (Pure metadata, never modifies message.mes)       */
+/* Generation, History Versioning & Persistence                               */
 /* -------------------------------------------------------------------------- */
 
-function buildBaiBaiRequestFromItem(item, { reader, bookTitle }) {
+function buildProviderPayload({ prompt, negativePrompt, size, channel, maxImages, reader }) {
   const lockedSize = reader.promptOrientationLock;
-  const size =
+  const effectiveSize =
     lockedSize === 'portrait' || lockedSize === 'landscape'
       ? lockedSize
-      : item?.size === 'landscape'
+      : size === 'landscape'
         ? 'landscape'
-        : 'portrait';
-
-  const req = {
-    prompt: String(item?.tag || item?.prompt || '').trim(),
-    size,
-    save: reader.baiBaiSaveToGallery !== false,
-    character: String(bookTitle || '').trim() || undefined,
+        : size === 'portrait'
+          ? 'portrait'
+          : null;
+  const lockDimensions = lockedSize === 'portrait' || lockedSize === 'landscape';
+  return {
+    prompt: String(prompt || '').trim(),
+    negative: String(negativePrompt || '').trim(),
+    size: effectiveSize,
+    lockDimensions,
+    channel,
+    maxImages,
   };
-  if (reader.promptIncludeNl !== false && item?.nl && String(item.nl).trim()) {
-    req.nl = String(item.nl).trim();
+}
+
+function syncInlineBlockToChat(ctx, chapterId, messageIndexHint, record, rawUrl, reader) {
+  if (reader.writeImagesToChatMessage === false) return 0;
+  const mIdx = findChapterMessageIndex(ctx, chapterId, messageIndexHint);
+  const msg = mIdx >= 0 ? ctx.chat[mIdx] : null;
+  if (!msg || typeof msg.mes !== 'string') {
+    logWarn('原文写入', `未在当前聊天中找到章节 ${chapterId} 对应的消息，已仅保存在阅读器元数据中`);
+    return 0;
   }
-  if (item?.negative && String(item.negative).trim()) {
-    req.negative = String(item.negative).trim();
+  const format = reader.chatMessageImageFormat === 'chatu8_tag' ? 'chatu8_tag' : 'markdown';
+  const persistedUrl = isNonBase64Url(rawUrl) ? rawUrl : '';
+  if (format === 'markdown' && !persistedUrl) {
+    logWarn('原文写入', '返回的图片为 base64 无文件路径，为防止撑爆聊天记录，仅保存于阅读器图库');
+    return 0;
   }
-  if (Array.isArray(item?.characters) && item.characters.length > 0) {
-    // Do NOT flatten into `prompt` — pass structured array per API v1 contract.
-    req.characters = item.characters
-      .filter((c) => c && c.name && c.tag)
-      .map((c) => ({
-        name: String(c.name).trim(),
-        tag: String(c.tag).trim(),
-        ...(reader.promptIncludeNl !== false && c.nl && String(c.nl).trim() ? { nl: String(c.nl).trim() } : {}),
-      }));
+  const { startTag, endTag } = getChatu8TagDelimiters(ctx);
+  const block = formatInlineIllustrationBlock(record, persistedUrl, format, { startTag, endTag });
+  if (!block) return 0;
+  const stripped = removeInlineIllustrationFromMessage(msg.mes, record.id);
+  const nextMes = insertInlineIllustrationIntoMessage(stripped.text, record.paragraphIndex, block, { id: record.id });
+  if (nextMes !== msg.mes) {
+    msg.mes = nextMes;
+    refreshChatMessageDom(ctx, mIdx, msg);
+    return 1;
   }
-  if (typeof item?.seed === 'number' && Number.isFinite(item.seed)) {
-    req.seed = item.seed;
-  }
-  return req;
+  return 0;
 }
 
 export async function generateChapterIllustration(
@@ -655,16 +827,13 @@ export async function generateChapterIllustration(
     paragraphIndex = null,
     rawSelection = '',
     prompt,
-    nl = '',
     negativePrompt = '',
-    characters = [],
     characterIds = [],
     stylePresetId = null,
     providerId = null,
     channel = 'single',
     maxImages = null,
     size = null,
-    seed = undefined,
     promptItems = null,
     triggerSource = 'manual',
     extraOptions = {},
@@ -677,29 +846,19 @@ export async function generateChapterIllustration(
   const reader = ensureExtensionSettings(ctx).reader;
   const provider = resolveActiveImageProvider(providerId, ctx, safeChannel);
   if (!provider) {
-    const err = new Error('当前通道没有可用的生图接口。请确认柏宝绘 API v1 已加载，或在「高级」设置自定义斜杠命令。');
-    err.code = 'not_configured';
-    throw err;
+    throw Object.assign(
+      new Error('当前通道没有可用的生图接口。请确认 st-chatu8 已安装并开启总开关（scriptEnabled），或在「高级」配置自定义斜杠命令。'),
+      { code: 'not_configured' },
+    );
   }
   if (!chapterId) throw new Error('缺少章节 ID，无法关联配图。');
 
-  const bookMeta = ensureBookMetadata(ctx);
   const status = typeof provider.getStatus === 'function' ? await provider.getStatus(ctx) : null;
-  if (provider.isBaiBaiV1 && status && !status.configured) {
-    const err = new Error(status.label || '柏宝绘后端未配置完成。');
-    err.code = 'not_configured';
-    throw err;
-  }
-  if (provider.isBaiBaiV1 && status && !status.supportsCharacters) {
-    const hasChars =
-      (Array.isArray(characters) && characters.length > 0) ||
-      (Array.isArray(promptItems) && promptItems.some((it) => it?.characters?.length > 0));
-    if (hasChars) {
-      logWarn('柏宝绘', `当前后端（${status.backend}）supportsCharacters=false，按 API v1 约定不把角色拍平进 prompt`);
-    }
+  if (status && !status.configured) {
+    throw Object.assign(new Error(status.label || 'st-chatu8 未启用。'), { code: 'not_configured' });
   }
 
-  // Multi-item batch execution
+  // Multi-item sequential execution
   if (Array.isArray(promptItems) && promptItems.length > 1 && !extraOptions.__singleItemPass) {
     const allRecords = [];
     const items = promptItems.slice(0, limit);
@@ -707,9 +866,7 @@ export async function generateChapterIllustration(
     let firstDataUrl = null;
     for (let i = 0; i < items.length; i++) {
       if (callbacks.signal?.aborted) {
-        const ab = new Error('已取消生图');
-        ab.code = 'aborted';
-        throw ab;
+        throw Object.assign(new Error('已取消生图'), { code: 'aborted' });
       }
       const it = items[i];
       callbacks.onProgress?.(`正在生成第 ${i + 1} / ${items.length} 张…`, { phase: 'generating', index: i + 1, total: items.length });
@@ -721,16 +878,13 @@ export async function generateChapterIllustration(
           paragraphIndex: typeof it.paragraphIndex === 'number' ? it.paragraphIndex : paragraphIndex,
           rawSelection: it.rawSelection || rawSelection,
           prompt: it.tag || it.prompt,
-          nl: it.nl || '',
           negativePrompt: it.negative || negativePrompt,
-          characters: it.characters || [],
           characterIds,
           stylePresetId,
           providerId: provider.id,
           channel: 'single',
           maxImages: 1,
           size: it.size || size,
-          seed: it.seed,
           triggerSource,
           extraOptions: { ...extraOptions, __singleItemPass: true, __batchId: parentBatchId },
         },
@@ -750,42 +904,19 @@ export async function generateChapterIllustration(
     };
   }
 
-  let requestPayload;
-  let storedPromptText = '';
-  if (provider.isBaiBaiV1) {
-    requestPayload = buildBaiBaiRequestFromItem(
-      { tag: prompt, prompt, nl, negative: negativePrompt, characters, size, seed },
-      { reader, bookTitle: bookMeta.title },
-    );
-    if (!requestPayload.prompt) {
-      const e = new Error('请先生成或输入生图提示词（tag）。');
-      e.code = 'invalid_args';
-      throw e;
-    }
-    storedPromptText = JSON.stringify(
-      {
-        tag: requestPayload.prompt,
-        ...(requestPayload.nl ? { nl: requestPayload.nl } : {}),
-        ...(requestPayload.characters ? { characters: requestPayload.characters } : {}),
-        size: requestPayload.size,
-      },
-      null,
-      2,
-    );
-  } else {
-    const finalPrompt = applyStylePresetToPrompt(prompt, stylePresetId, ctx);
-    if (!finalPrompt) throw new Error('请先生成或输入生图提示词。');
-    requestPayload = {
-      prompt: finalPrompt,
-      nl: String(nl || '').trim(),
-      negative: String(negativePrompt || '').trim(),
-      characters: Array.isArray(characters) ? characters : [],
-      size: size === 'landscape' ? 'landscape' : 'portrait',
-      channel: safeChannel,
-      maxImages: limit,
-    };
-    storedPromptText = finalPrompt;
+  const finalPrompt = applyStylePresetToPrompt(prompt, stylePresetId, ctx);
+  if (!finalPrompt) {
+    throw Object.assign(new Error('请先生成或输入生图提示词。'), { code: 'invalid_args' });
   }
+
+  const requestPayload = buildProviderPayload({
+    prompt: finalPrompt,
+    negativePrompt,
+    size,
+    channel: safeChannel,
+    maxImages: limit,
+    reader,
+  });
 
   const rawResult = await provider.generate(
     requestPayload,
@@ -796,30 +927,16 @@ export async function generateChapterIllustration(
     ctx,
   );
 
-  let imageList = [];
-  let imageSource = 'extract';
-  if (provider.isBaiBaiV1) {
-    if (rawResult?.dataUrl && typeof rawResult.dataUrl === 'string') {
-      imageList = [rawResult.dataUrl];
-      imageSource = 'dataUrl';
-    } else if (rawResult?.url && typeof rawResult.url === 'string') {
-      imageList = [rawResult.url];
-      imageSource = 'url';
-    } else if (rawResult?.path && typeof rawResult.path === 'string') {
-      imageList = [rawResult.path];
-      imageSource = 'path';
-    }
-  } else {
-    imageList = extractImageUrlsFromAny(rawResult).slice(0, limit);
-  }
+  const imageList = provider.isChatu8
+    ? (rawResult?.imageData ? [rawResult.imageData] : [])
+    : extractImageUrlsFromAny(rawResult).slice(0, limit);
 
   if (!imageList.length) {
     const keys = rawResult && typeof rawResult === 'object' ? Object.keys(rawResult).join(', ') : typeof rawResult;
     const msg = `${provider.name} 未返回有效的图片数据（返回字段：${keys || '空'}）。`;
-    logError('柏宝绘', msg);
+    logError('st-chatu8', msg);
     throw new Error(msg);
   }
-  logDebug('柏宝绘', `已提取 ${imageList.length} 张图片（来源：${imageSource}）`);
 
   const batchId = extraOptions.__batchId || `batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const createdAt = new Date().toISOString();
@@ -833,10 +950,18 @@ export async function generateChapterIllustration(
       chapterId,
       chapterTitle,
       provider: provider.id,
-      prompt: storedPromptText,
+      prompt: finalPrompt,
       batchId,
       channel: safeChannel,
     });
+
+    const versionEntry = {
+      assetId,
+      prompt: finalPrompt,
+      negativePrompt: String(negativePrompt || '').trim(),
+      backend: rawResult?.backend || null,
+      createdAt,
+    };
 
     records.push({
       id: illustrationId,
@@ -850,21 +975,20 @@ export async function generateChapterIllustration(
       chapterIndex,
       chapterTitle,
       paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null,
-      rawSelection: String(rawSelection || prompt).slice(0, 300),
-      prompt: storedPromptText,
-      stylePresetId: !provider.isBaiBaiV1 && stylePresetId && stylePresetId !== 'none' ? stylePresetId : null,
+      rawSelection: String(rawSelection || finalPrompt).slice(0, 300),
+      prompt: finalPrompt,
+      negativePrompt: String(negativePrompt || '').trim(),
+      stylePresetId: stylePresetId && stylePresetId !== 'none' ? stylePresetId : null,
       characterIds: Array.isArray(characterIds) ? characterIds.filter(Boolean) : [],
       provider: provider.id,
       providerName: provider.name,
-      backendMeta:
-        typeof rawResult === 'object' && rawResult
-          ? {
-              seed: rawResult.seed ?? null,
-              backend: rawResult.backend ?? null,
-              path: rawResult.path ?? null,
-              charactersApplied: Boolean(rawResult.charactersApplied),
-            }
-          : {},
+      backendMeta: {
+        backend: rawResult?.backend || null,
+        isVideo: Boolean(rawResult?.isVideo),
+        format: rawResult?.format || 'image',
+      },
+      versions: [versionEntry],
+      activeVersionIndex: 0,
       createdAt,
     });
   }
@@ -874,37 +998,10 @@ export async function generateChapterIllustration(
   if (!Array.isArray(targetMeta.illustrations[chapterId])) targetMeta.illustrations[chapterId] = [];
   targetMeta.illustrations[chapterId].unshift(...records);
   targetMeta.updatedAt = createdAt;
-  // Optionally sync generated image block directly into the corresponding paragraph of `message.mes`
+
   let syncedToChat = 0;
-  if (reader.writeImagesToChatMessage !== false) {
-    const mIdx = findChapterMessageIndex(ctx, chapterId, extraOptions?.messageIndex);
-    const msg = mIdx >= 0 ? ctx.chat[mIdx] : null;
-    if (msg && typeof msg.mes === 'string') {
-      const format = reader.chatMessageImageFormat === 'bbi_image' ? 'bbi_image' : 'markdown';
-      let nextMes = msg.mes;
-      for (let i = 0; i < records.length; i++) {
-        const rec = records[i];
-        const rawUrl = imageList[i];
-        const persistedUrl = rec.backendMeta?.path || (isNonBase64Url(rawUrl) ? rawUrl : '');
-        if (format === 'markdown' && !persistedUrl) {
-          logWarn('原文写入', `第 ${i + 1} 张仅返回 base64 无文件路径，为防止撑爆聊天记录，仅保存于阅读器图库（可在柏宝绘开启「存入图库」）`);
-          continue;
-        }
-        const block = formatInlineIllustrationBlock(rec, persistedUrl, format);
-        if (!block) continue;
-        const updated = insertInlineIllustrationIntoMessage(nextMes, rec.paragraphIndex, block, { id: rec.id });
-        if (updated !== nextMes) {
-          nextMes = updated;
-          syncedToChat += 1;
-        }
-      }
-      if (syncedToChat > 0) {
-        msg.mes = nextMes;
-        refreshChatMessageDom(ctx, mIdx, msg);
-      }
-    } else {
-      logWarn('原文写入', `未在当前聊天中找到章节 ${chapterId} 对应的消息，已仅保存在阅读器元数据中`);
-    }
+  for (let i = 0; i < records.length; i++) {
+    syncedToChat += syncInlineBlockToChat(ctx, chapterId, extraOptions?.messageIndex, records[i], imageList[i], reader);
   }
 
   await saveCurrentChat(ctx);
@@ -914,12 +1011,7 @@ export async function generateChapterIllustration(
     syncedToChat > 0
       ? `已保存 ${records.length} 张配图并写入聊天原文${anchorDesc}（同步 ${syncedToChat} 张）`
       : `已保存 ${records.length} 张配图到「${chapterTitle || chapterId}」${anchorDesc}`,
-    {
-      chapterId,
-      paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null,
-      source: imageSource,
-      syncedToChat,
-    },
+    { chapterId, paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null, syncedToChat },
   );
 
   emit('illustration:added', { chapterId, illustration: records[0], records, batchId, channel: safeChannel, syncedToChat });
@@ -931,6 +1023,153 @@ export async function generateChapterIllustration(
     batchId,
     channel: safeChannel,
   };
+}
+
+/**
+ * Redraw an existing illustration in-place, appending a new version to `versions[]`
+ * so the user can flip between previous generations with ‹ / ›.
+ */
+export async function redrawChapterIllustration(
+  chapterId,
+  illustrationId,
+  { overridePrompt = null, overrideNegative = null, signal = null, onProgress = null } = {},
+  ctx = getSTContext(),
+) {
+  const bookMeta = ensureBookMetadata(ctx);
+  const list = bookMeta.illustrations?.[chapterId];
+  if (!Array.isArray(list)) throw new Error('未找到章节插图列表。');
+  const record = list.find((item) => item.id === illustrationId);
+  if (!record) throw new Error('未找到目标插图记录。');
+
+  const reader = ensureExtensionSettings(ctx).reader;
+  const provider = resolveActiveImageProvider(record.provider || null, ctx, 'single') || resolveActiveImageProvider('auto', ctx, 'single');
+  if (!provider) {
+    throw Object.assign(new Error('未找到可用的生图接口（请确认 st-chatu8 已启用）。'), { code: 'not_configured' });
+  }
+
+  const nextPrompt = String(overridePrompt ?? record.prompt ?? '').trim();
+  const nextNegative = String(overrideNegative ?? record.negativePrompt ?? '').trim();
+  if (!nextPrompt) throw new Error('提示词为空，无法重绘。');
+
+  const payload = buildProviderPayload({
+    prompt: nextPrompt,
+    negativePrompt: nextNegative,
+    size: null,
+    channel: 'single',
+    maxImages: 1,
+    reader,
+  });
+
+  const rawResult = await provider.generate(payload, { signal, onProgress }, ctx);
+  const imageList = provider.isChatu8
+    ? (rawResult?.imageData ? [rawResult.imageData] : [])
+    : extractImageUrlsFromAny(rawResult).slice(0, 1);
+  if (!imageList.length) {
+    throw new Error(`${provider.name} 重绘未返回有效图片。`);
+  }
+
+  const newDataUrl = imageList[0];
+  const createdAt = new Date().toISOString();
+  const newAssetId = `asset_${illustrationId}_v${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+  await saveMediaAsset(newAssetId, newDataUrl, {
+    chapterId,
+    chapterTitle: record.chapterTitle,
+    provider: provider.id,
+    prompt: nextPrompt,
+    illustrationId,
+    isRedraw: true,
+  });
+
+  const existingVersions = normalizeVersions(record);
+  existingVersions.push({
+    assetId: newAssetId,
+    prompt: nextPrompt,
+    negativePrompt: nextNegative,
+    backend: rawResult?.backend || null,
+    createdAt,
+  });
+
+  record.versions = existingVersions;
+  record.activeVersionIndex = existingVersions.length - 1;
+  record.assetId = newAssetId;
+  record.prompt = nextPrompt;
+  record.negativePrompt = nextNegative;
+  record.provider = provider.id;
+  record.providerName = provider.name;
+  record.backendMeta = {
+    backend: rawResult?.backend || null,
+    isVideo: Boolean(rawResult?.isVideo),
+    format: rawResult?.format || 'image',
+  };
+  bookMeta.updatedAt = createdAt;
+
+  syncInlineBlockToChat(ctx, chapterId, null, record, newDataUrl, reader);
+  await saveCurrentChat(ctx);
+
+  const resolved = { ...record, dataUrl: newDataUrl };
+  emit('illustration:updated', { chapterId, illustration: resolved });
+  logInfo('重绘', `已生成第 ${existingVersions.length} 版并切换为当前图（${record.chapterTitle || chapterId}）`);
+  return resolved;
+}
+
+/**
+ * Switch active version index on an illustration (`delta` = -1 / +1 or explicit `targetIndex`).
+ */
+export async function switchIllustrationVersion(chapterId, illustrationId, { delta = 0, targetIndex = null } = {}, ctx = getSTContext()) {
+  const bookMeta = ensureBookMetadata(ctx);
+  const list = bookMeta.illustrations?.[chapterId];
+  if (!Array.isArray(list)) return null;
+  const record = list.find((item) => item.id === illustrationId);
+  if (!record) return null;
+
+  const versions = normalizeVersions(record);
+  if (versions.length <= 1) return null;
+
+  const curIdx = clampVersionIndex(record.activeVersionIndex, versions.length);
+  const nextIdx =
+    typeof targetIndex === 'number'
+      ? (targetIndex + versions.length) % versions.length
+      : (curIdx + delta + versions.length) % versions.length;
+  if (nextIdx === curIdx) return null;
+
+  const targetVer = versions[nextIdx];
+  record.versions = versions;
+  record.activeVersionIndex = nextIdx;
+  record.assetId = targetVer.assetId;
+  record.prompt = targetVer.prompt || record.prompt;
+  record.negativePrompt = targetVer.negativePrompt ?? record.negativePrompt;
+  bookMeta.updatedAt = new Date().toISOString();
+
+  const asset = await getMediaAsset(targetVer.assetId);
+  const dataUrl = asset?.dataUrl || null;
+  if (dataUrl) {
+    syncInlineBlockToChat(ctx, chapterId, null, record, dataUrl, ensureExtensionSettings(ctx).reader);
+  }
+  await saveCurrentChat(ctx);
+
+  const resolved = { ...record, dataUrl };
+  emit('illustration:updated', { chapterId, illustration: resolved });
+  return resolved;
+}
+
+function normalizeVersions(record) {
+  if (Array.isArray(record.versions) && record.versions.length > 0) {
+    return record.versions;
+  }
+  return [
+    {
+      assetId: record.assetId,
+      prompt: record.prompt || '',
+      negativePrompt: record.negativePrompt || '',
+      backend: record.backendMeta?.backend || null,
+      createdAt: record.createdAt || new Date().toISOString(),
+    },
+  ];
+}
+
+function clampVersionIndex(idx, len) {
+  if (!Number.isFinite(idx)) return Math.max(0, len - 1);
+  return Math.max(0, Math.min(len - 1, Math.floor(idx)));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1013,9 +1252,8 @@ async function drainBackgroundQueue() {
   } catch (err) {
     const code = err?.code || '';
     if (code === 'rate_limited') {
-      // Back off and put the job back at the front for one deferred retry
       queuePausedUntil = Date.now() + 25000;
-      logWarn('后台队列', `触发 rate_limited，队列暂停 25 秒后重试: ${job.label}`);
+      logWarn('后台队列', `触发限流，队列暂停 25 秒后重试: ${job.label}`);
       if (!job._retriedAfterLimit) {
         job._retriedAfterLimit = true;
         backgroundQueue.unshift(job);
@@ -1043,8 +1281,17 @@ export async function getChapterIllustrations(chapterId, ctx = getSTContext()) {
   const list = bookMeta.illustrations?.[chapterId] || [];
   const resolved = [];
   for (const item of list) {
-    const asset = await getMediaAsset(item.assetId);
-    resolved.push({ ...item, dataUrl: asset?.dataUrl || null });
+    const versions = normalizeVersions(item);
+    const activeVersionIndex = clampVersionIndex(item.activeVersionIndex, versions.length);
+    const activeAssetId = versions[activeVersionIndex]?.assetId || item.assetId;
+    const asset = await getMediaAsset(activeAssetId);
+    resolved.push({
+      ...item,
+      assetId: activeAssetId,
+      versions,
+      activeVersionIndex,
+      dataUrl: asset?.dataUrl || null,
+    });
   }
   return resolved;
 }
@@ -1056,10 +1303,16 @@ export async function getAllBookIllustrations(ctx = getSTContext()) {
   for (const [chapterId, list] of Object.entries(map)) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
-      const asset = await getMediaAsset(item.assetId);
+      const versions = normalizeVersions(item);
+      const activeVersionIndex = clampVersionIndex(item.activeVersionIndex, versions.length);
+      const activeAssetId = versions[activeVersionIndex]?.assetId || item.assetId;
+      const asset = await getMediaAsset(activeAssetId);
       all.push({
         ...item,
         chapterId: item.chapterId || chapterId,
+        assetId: activeAssetId,
+        versions,
+        activeVersionIndex,
         dataUrl: asset?.dataUrl || null,
       });
     }
@@ -1083,7 +1336,6 @@ function findChapterMessageIndex(ctx, chapterId, hintIndex = null) {
   for (let i = 0; i < chat.length; i++) {
     if (chat[i]?.extra?.[EXTRA_KEY]?.chapterId === chapterId) return i;
   }
-  // Fallback: match recoveryIndex entry if message.extra was stripped
   const meta = ctx?.chatMetadata?.[EXTRA_KEY];
   const rec = Array.isArray(meta?.recoveryIndex) ? meta.recoveryIndex.find((r) => r?.chapterId === chapterId) : null;
   if (rec && typeof rec.messageIndex === 'number' && rec.messageIndex >= 0 && rec.messageIndex < chat.length) {
@@ -1098,7 +1350,7 @@ function refreshChatMessageDom(ctx, messageIndex, msg) {
       ctx.updateMessageBlock(messageIndex, msg);
     }
   } catch {
-    // Non-fatal: chat array is source of truth
+    // Non-fatal
   }
 }
 
@@ -1109,9 +1361,13 @@ export async function removeChapterIllustration(chapterId, illustrationId, ctx =
   const target = list.find((item) => item.id === illustrationId);
   if (!target) return false;
   bookMeta.illustrations[chapterId] = list.filter((item) => item.id !== illustrationId);
-  await deleteMediaAsset(target.assetId);
 
-  // Also strip the matching inline illustration block from `message.mes` if present
+  const versions = normalizeVersions(target);
+  const assetIds = new Set([target.assetId, ...versions.map((v) => v.assetId)].filter(Boolean));
+  for (const aid of assetIds) {
+    await deleteMediaAsset(aid);
+  }
+
   const mIdx = findChapterMessageIndex(ctx, chapterId);
   if (mIdx >= 0 && typeof ctx.chat[mIdx]?.mes === 'string') {
     const res = removeInlineIllustrationFromMessage(ctx.chat[mIdx].mes, illustrationId);

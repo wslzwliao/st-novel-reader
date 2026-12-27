@@ -2,7 +2,7 @@
  * st-novel-reader: Lightweight In-Memory Runtime Logger
  *
  * Captures prompt generation, parsing, retries, character memory updates,
- * auto-prefetch triggers, and STBaiBaiImage API v1 calls/progress/error codes
+ * auto-prefetch triggers, and st-chatu8 event calls/progress/error codes
  * so users can inspect exact execution steps live during generation.
  */
 
@@ -45,7 +45,7 @@ function safeDetailString(detail) {
 /**
  * Append a structured log entry and notify listeners.
  * @param {'info'|'warn'|'error'|'debug'} level
- * @param {string} stage Short tag e.g. '提示词', '解析', '角色库', '柏宝绘', '自动预生成'
+ * @param {string} stage Short tag e.g. '提示词', '解析', '角色库', 'st-chatu8', '自动预生成'
  * @param {string} message Plain-language summary
  * @param {unknown} [detail] Optional structured payload
  */

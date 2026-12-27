@@ -47,31 +47,26 @@ export const DEFAULT_READER_SETTINGS = {
   showIllustrations: true,
   collapseImages: false,
   showEntryButton: true,
-  activeImageAdapterId: 'auto', // Single-image channel: 'auto' | 'baibai-v1' | 'custom:single' | 'none'
-  chapterImageAdapterId: 'same', // Chapter/multi-image channel: 'same' | 'auto' | 'baibai-v1' | 'custom:chapter' | 'none'
+  activeImageAdapterId: 'auto', // Single-image channel: 'auto' | 'st-chatu8' | 'custom:single' | 'none'
+  chapterImageAdapterId: 'same', // Chapter/multi-image channel: 'same' | 'auto' | 'st-chatu8' | 'custom:chapter' | 'none'
   customSingleCommand: '', // Optional fallback slash command template, e.g. '/sd {{prompt}}'
   customChapterCommand: '', // Optional fallback slash command template, e.g. '/sd {{prompt}}'
-  promptMode: 'simple', // 'simple' (fast direct English tags) | 'v5' (full BaiBaiImage V5 spec + thinking + changes)
+  promptMode: 'simple', // 'simple' (fast direct English tags) | 'chatu8' (st-chatu8 preset/jailbreak/triggers + own LLM channel)
   promptSimpleText: '', // Empty falls back to DEFAULT_SIMPLE_PROMPT_TEMPLATE
-  promptAssemblyMode: 'independent', // 'independent' | 'preset'
-  promptCastMode: 'auto', // 'auto' | 'char-only' | 'user-only' | 'pair' | 'group'
+  chatu8UseOwnLLM: true, // When st-chatu8 is enabled, route simple mode tag generation through st-chatu8 LLM channel too
+  chatu8StartTag: '', // Empty reads live startTag from extension_settings['st-chatu8'] (fallback 'image###')
+  chatu8EndTag: '', // Empty reads live endTag from extension_settings['st-chatu8'] (fallback '###')
   promptOrientationLock: 'auto', // 'auto' | 'portrait' | 'landscape'
-  promptOutputFormat: 'json', // 'json' | 'tags'
-  promptWrapperMode: 'none', // 'none' | 'bbi_image' | 'image_tag' | 'slash_image' | 'custom'
-  customPromptWrapper: '', // e.g. '<bbi_image>{{content}}</bbi_image>'
-  promptIncludeNl: true, // toggle {{#nl}} vs {{^nl}} in spec & thinking
+  promptOutputFormat: 'tags', // 'tags' | 'json'
+  promptWrapperMode: 'none', // 'none' | 'chatu8_tag' | 'image_tag' | 'slash_image' | 'custom'
+  customPromptWrapper: '', // e.g. 'image###\n{{content}}\n###'
   promptMaxImagesSingle: 1,
   promptMaxImagesChapter: 4,
   promptRetryCount: 1,
   promptContextMessages: 2,
   autoGeneratePromptOnClick: true, // Auto-run prose->tag step when clicking generate on empty textarea
-  showThinkingPreview: true,
-  promptSpecText: '', // Empty falls back to DEFAULT_NOVELAI_V5_SPEC (spec only)
-  promptThinkingText: '', // Empty falls back to DEFAULT_NOVELAI_V5_THINKING (thinking only)
-  promptJailbreakText: '', // Optional user-provided jailbreak prompt (blank = omitted)
-  baiBaiSaveToGallery: true, // Passed as `save` to STBaiBaiImage API v1
   writeImagesToChatMessage: true, // Insert generated images right below the corresponding paragraph in message.mes
-  chatMessageImageFormat: 'markdown', // 'markdown' | 'bbi_image'
+  chatMessageImageFormat: 'markdown', // 'markdown' | 'chatu8_tag'
   autoPrefetchNextChapter: false, // Background silent prefetch for chapter N+1
   autoPrefetchNextChapterCount: 2, // Images per prefetched next chapter
   autoPrefetchOnPageFlip: false, // Background silent prefetch every N page flips
@@ -204,6 +199,12 @@ export function ensureExtensionSettings(ctx = getSTContext()) {
   const settings = root[MODULE_NAME];
   settings.schemaVersion = SCHEMA_VERSION;
   settings.reader = { ...DEFAULT_READER_SETTINGS, ...(settings.reader || {}) };
+  // Migrate legacy removed plugin identifiers cleanly to st-chatu8 / auto
+  if (settings.reader.activeImageAdapterId === 'baibai-v1') settings.reader.activeImageAdapterId = 'auto';
+  if (settings.reader.chapterImageAdapterId === 'baibai-v1') settings.reader.chapterImageAdapterId = 'same';
+  if (settings.reader.promptMode === 'v5') settings.reader.promptMode = 'chatu8';
+  if (settings.reader.promptWrapperMode === 'bbi_image') settings.reader.promptWrapperMode = 'chatu8_tag';
+  if (settings.reader.chatMessageImageFormat === 'bbi_image') settings.reader.chatMessageImageFormat = 'chatu8_tag';
   if (!Array.isArray(settings.reader.stylePresets)) {
     settings.reader.stylePresets = DEFAULT_STYLE_PRESETS.map((p) => ({ ...p }));
   }
@@ -837,8 +838,7 @@ function applyOpsToCharMap(charMap, ops, lockedNames) {
 
 /**
  * Compute the merged character library snapshot as seen BEFORE `targetChapterIndex`.
- * Combines read-only STBaiBaiImage entries (global entries are locked) +
- * manual book entries + chapter deltas strictly from chapterIndex < targetChapterIndex.
+ * Combines manual book entries + chapter deltas strictly from chapterIndex < targetChapterIndex.
  */
 export function computeBookCharSnapshotBeforeChapter(
   bookMeta,
@@ -850,11 +850,10 @@ export function computeBookCharSnapshotBeforeChapter(
   const charMap = new Map();
   const lockedNames = new Set();
 
-  // 1) Read-only entries from STBaiBaiImage.getCharacters()
+  // 1) Optional read-only external entries passed by caller
   for (const g of Array.isArray(globalEntries) ? globalEntries : []) {
     if (!g || !g.name) continue;
     const entry = cloneCharEntry(g, g.source || 'manual', g.scope || 'chat');
-    entry.fromBaiBai = true;
     if (entry.scope === 'global') {
       entry.locked = true;
       lockedNames.add(entry.name);
@@ -866,9 +865,8 @@ export function computeBookCharSnapshotBeforeChapter(
   for (const m of lib.entries) {
     if (!m || !m.name) continue;
     const existing = charMap.get(m.name);
-    if (existing?.fromBaiBai && existing.locked) continue;
+    if (existing?.locked && existing.scope === 'global') continue;
     const entry = cloneCharEntry(m, m.source || 'manual', 'book');
-    entry.fromBaiBai = false;
     if (entry.locked) lockedNames.add(entry.name);
     charMap.set(entry.name, entry);
   }

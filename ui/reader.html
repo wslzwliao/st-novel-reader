@@ -71,18 +71,18 @@
         <p class="stnr-cfg-hint">主题、字体、字号、翻页方式、自定义配色等阅读排版设置，请进入小说后轻点屏幕中间 →「阅读设置」调整。</p>
       </section>
 
-      <!-- 2. Plugin Connection (Exact STBaiBaiImage API v1) -->
+      <!-- 2. Plugin Connection (st-chatu8 Event Bus) -->
       <section class="stnr-cfg-card">
         <div class="stnr-cfg-head">
-          <h3 class="stnr-cfg-title">生图插件连接</h3>
+          <h3 class="stnr-cfg-title">生图插件连接（st-chatu8）</h3>
           <button type="button" class="stnr-text-btn" id="stnr-hub-refresh-providers">刷新状态</button>
         </div>
-        <p class="stnr-cfg-hint">仅精准接入柏宝绘公开接口 <code>STBaiBaiImage</code> API v1（或手动注册插件 / 下方高级斜杠兜底）。生成图片默认同步插入聊天原文对应段落下方（删除配图时也会同步移除）。</p>
+        <p class="stnr-cfg-hint">通过 SillyTavern 原生事件无损调用 <code>damoshen123/st-chatu8</code>（无需改源码），自动覆盖其当前启用的任意后端：NovelAI（含 V5 / 4.5）、ComfyUI、SD、Banana、RunningHub。</p>
 
         <div class="stnr-field">
           <div class="stnr-field-label">单图通道</div>
           <select id="stnr-hub-provider-select" class="stnr-input">
-            <option value="auto">自动（优先柏宝绘 API v1）</option>
+            <option value="auto">自动（优先 st-chatu8）</option>
           </select>
           <div class="stnr-cfg-hint" id="stnr-hub-provider-status">检测中…</div>
         </div>
@@ -96,26 +96,32 @@
         <div class="stnr-field">
           <div class="stnr-field-label">画幅方向锁定</div>
           <select id="stnr-hub-orientation-lock" class="stnr-input">
-            <option value="auto">自动（由模型按景别决定横/竖）</option>
-            <option value="portrait">锁定竖图（portrait）</option>
-            <option value="landscape">锁定横图（landscape）</option>
+            <option value="auto">自动（沿用 st-chatu8 插件分辨率）</option>
+            <option value="portrait">锁定竖图（832×1216）</option>
+            <option value="landscape">锁定横图（1216×832）</option>
           </select>
         </div>
         <div class="stnr-field">
           <div class="stnr-field-label">写入聊天原文格式</div>
           <select id="stnr-hub-chat-img-format" class="stnr-input">
             <option value="markdown">Markdown 图片 ![...](/user/images/...)（推荐，酒馆直接显示）</option>
-            <option value="bbi_image">&lt;bbi_image&gt; 柏宝绘标签格式</option>
+            <option value="chatu8_tag">st-chatu8 标记（image### … ###）</option>
           </select>
+        </div>
+        <div class="stnr-cfg-two-col">
+          <div class="stnr-field">
+            <div class="stnr-field-label">起始标记（留空读取插件设置）</div>
+            <input type="text" id="stnr-hub-chatu8-start-tag" class="stnr-input" placeholder="默认 image###" />
+          </div>
+          <div class="stnr-field">
+            <div class="stnr-field-label">结束标记（留空读取插件设置）</div>
+            <input type="text" id="stnr-hub-chatu8-end-tag" class="stnr-input" placeholder="默认 ###" />
+          </div>
         </div>
         <div class="stnr-toggle-list">
           <label class="stnr-field-row">
             <span>将配图同步写入聊天原文对应段落（message.mes）</span>
             <input type="checkbox" class="stnr-checkbox" data-setting-toggle="writeImagesToChatMessage" />
-          </label>
-          <label class="stnr-field-row">
-            <span>同时存入柏宝绘图库（save: true，按书名归档）</span>
-            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="baiBaiSaveToGallery" />
           </label>
         </div>
       </section>
@@ -175,30 +181,38 @@
         </div>
       </section>
 
-      <!-- 4. Prompt Specification & Output -->
+      <!-- 4. Prompt Generation Mode (Simple vs st-chatu8 Plugin Preset) -->
       <section class="stnr-cfg-card">
         <div class="stnr-cfg-head">
-          <h3 class="stnr-cfg-title">提示词生成方式与规范</h3>
-          <button type="button" class="stnr-text-btn" id="stnr-hub-reset-spec">恢复默认 V5 规范</button>
+          <h3 class="stnr-cfg-title">提示词生成方式</h3>
+          <button type="button" class="stnr-text-btn" id="stnr-hub-reset-simple">恢复默认简洁模板</button>
         </div>
 
         <div class="stnr-field">
-          <div class="stnr-field-label">提示词生成方式</div>
+          <div class="stnr-field-label">提示词模式</div>
           <select id="stnr-hub-prompt-mode" class="stnr-input">
-            <option value="simple">简洁直出（默认 · 快，直接输出英文 tag）</option>
-            <option value="v5">柏宝绘 V5 规范（长思考 + 角色建档 + 多角色拆槽）</option>
+            <option value="simple">简洁模式（默认 · 直接输出英文 tag）</option>
+            <option value="chatu8">st-chatu8 插件模式（读取插件预设 / 破限 / 触发条目 + 独立副 API）</option>
           </select>
+        </div>
+
+        <div class="stnr-toggle-list">
+          <label class="stnr-field-row">
+            <span>简洁模式下也优先使用 st-chatu8 独立副 API 写词</span>
+            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="chatu8UseOwnLLM" />
+          </label>
         </div>
 
         <div id="stnr-hub-simple-wrap">
           <div class="stnr-field">
-            <div class="stnr-cfg-head">
-              <div class="stnr-field-label">简洁直出提示词模板</div>
-              <button type="button" class="stnr-text-btn" id="stnr-hub-reset-simple">恢复默认简洁模板</button>
-            </div>
+            <div class="stnr-field-label">简洁直出提示词模板</div>
             <textarea id="stnr-hub-prompt-simple" class="stnr-input stnr-textarea" rows="5" placeholder="留空则使用内置简洁直出提示词…"></textarea>
-            <div class="stnr-cfg-hint">单图直接输出一行英文 tag，多图输出极简 JSON 数组，速度快、不容易掉格式；出图仍走柏宝绘 API v1（自动套用柏宝绘画师串/质量词）。</div>
+            <div class="stnr-cfg-hint">单图直接输出一行英文 tag，多图自动用 <code>image### … ###</code> 分块输出；出图走 st-chatu8 当前激活后端。</div>
           </div>
+        </div>
+
+        <div id="stnr-hub-chatu8-wrap" hidden>
+          <p class="stnr-cfg-hint">自动通过 <code>ch-llm-image-gen-get-prompt-request</code> 读取你在 st-chatu8 内配好的预设、破限与触发条目，合并选中正文后发送给 <code>ch-llm-image-gen-request</code>（支持插件自带队列与重试）。请确保已在 st-chatu8 内开启 <code>scriptEnabled</code>。</p>
         </div>
 
         <div class="stnr-cfg-two-col">
@@ -207,100 +221,38 @@
             <input type="number" id="stnr-hub-max-chapter" class="stnr-input stnr-num" min="1" max="12" value="4" />
           </div>
           <div class="stnr-field">
-            <div class="stnr-field-label">包裹方式（兜底/复制用）</div>
-            <select id="stnr-hub-prompt-wrapper-mode" class="stnr-input">
-              <option value="none">不包裹</option>
-              <option value="bbi_image">&lt;bbi_image&gt;…&lt;/bbi_image&gt;</option>
-              <option value="image_tag">&lt;image&gt;…&lt;/image&gt;</option>
-              <option value="slash_image">/image …</option>
-              <option value="custom">自定义包裹模板</option>
+            <div class="stnr-field-label">编辑器显示格式</div>
+            <select id="stnr-hub-prompt-output-format" class="stnr-input">
+              <option value="tags">纯 Tag 文本（推荐）</option>
+              <option value="json">JSON 结构化</option>
             </select>
           </div>
         </div>
 
+        <div class="stnr-field">
+          <div class="stnr-field-label">包裹方式（复制 / 兜底用）</div>
+          <select id="stnr-hub-prompt-wrapper-mode" class="stnr-input">
+            <option value="none">不包裹</option>
+            <option value="chatu8_tag">image### … ###（st-chatu8 默认）</option>
+            <option value="image_tag">&lt;image&gt;…&lt;/image&gt;</option>
+            <option value="slash_image">/image …</option>
+            <option value="custom">自定义包裹模板</option>
+          </select>
+        </div>
+
         <div class="stnr-field" id="stnr-hub-custom-wrapper-field" hidden>
           <div class="stnr-field-label">自定义包裹模板（支持 {{content}}）</div>
-          <input type="text" id="stnr-hub-custom-wrapper" class="stnr-input" placeholder="例如：<bbi_image>{{content}}</bbi_image>" />
-        </div>
-
-        <div id="stnr-hub-v5-wrap" hidden>
-          <div class="stnr-cfg-two-col">
-            <div class="stnr-field">
-              <div class="stnr-field-label">消息组装模式</div>
-              <select id="stnr-hub-assembly-mode" class="stnr-input">
-                <option value="independent">独立模式（含角色卡/人设/规范）</option>
-                <option value="preset">预设模式（只读剧情素材封装）</option>
-              </select>
-            </div>
-            <div class="stnr-field">
-              <div class="stnr-field-label">出场角色策略</div>
-              <select id="stnr-hub-cast-mode" class="stnr-input">
-                <option value="auto">自动（按剧情主次）</option>
-                <option value="char-only">仅角色（不含我 / 第一人称 POV）</option>
-                <option value="user-only">仅主角（只画我）</option>
-                <option value="pair">双人同框优先</option>
-                <option value="group">群像优先</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="stnr-cfg-two-col">
-            <div class="stnr-field">
-              <div class="stnr-field-label">编辑器显示格式</div>
-              <select id="stnr-hub-prompt-output-format" class="stnr-input">
-                <option value="json">JSON 结构化（推荐）</option>
-                <option value="tags">纯 Tag 文本</option>
-              </select>
-            </div>
-            <div class="stnr-field">
-              <div class="stnr-field-label">解析失败自动重试次数</div>
-              <input type="number" id="stnr-hub-retry-count" class="stnr-input stnr-num" min="0" max="3" value="1" />
-            </div>
-          </div>
-
-          <div class="stnr-toggle-list">
-            <label class="stnr-field-row">
-              <span>启用英文自然语言 nl 字段（关闭则纯 Tag 输出）</span>
-              <input type="checkbox" class="stnr-checkbox" data-setting-toggle="promptIncludeNl" />
-            </label>
-          </div>
-
-          <div class="stnr-field">
-            <div class="stnr-field-label">提示词书写规范（独立编辑，支持 {{#nl}}…{{/nl}} / {{^nl}}…{{/nl}}）</div>
-            <textarea id="stnr-hub-prompt-spec" class="stnr-input stnr-textarea stnr-spec-textarea" rows="7" placeholder="留空则使用内置 NovelAI 4.5/V5 规范…"></textarea>
-          </div>
-        </div>
-      </section>
-
-      <!-- 5. Thinking Checklist & Optional Jailbreak -->
-      <section class="stnr-cfg-card">
-        <div class="stnr-cfg-head">
-          <h3 class="stnr-cfg-title">思维链与破限词</h3>
-          <button type="button" class="stnr-text-btn" id="stnr-hub-reset-thinking">恢复默认思考清单</button>
-        </div>
-        <div class="stnr-toggle-list">
-          <label class="stnr-field-row">
-            <span>在生成弹窗中折叠显示 &lt;thinking&gt; 预览</span>
-            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="showThinkingPreview" />
-          </label>
-        </div>
-        <div class="stnr-field">
-          <div class="stnr-field-label">思维链 / 输出前思考清单（与规范独立拆分）</div>
-          <textarea id="stnr-hub-prompt-thinking" class="stnr-input stnr-textarea stnr-spec-textarea" rows="7" placeholder="留空则使用内置输出前思考清单…"></textarea>
-        </div>
-        <div class="stnr-field">
-          <div class="stnr-field-label">可选破限词（仅独立模式置顶，默认留空不发送）</div>
-          <textarea id="stnr-hub-prompt-jailbreak" class="stnr-input stnr-textarea" rows="3" placeholder="留空则不注入破限词；需要时可自行粘贴…"></textarea>
+          <input type="text" id="stnr-hub-custom-wrapper" class="stnr-input" placeholder="例如：image### {{content}} ###" />
         </div>
       </section>
 
       <!-- 6. Character Appearance Memory Library -->
       <section class="stnr-cfg-card">
         <div class="stnr-cfg-head">
-          <h3 class="stnr-cfg-title">角色外貌记忆库</h3>
-          <button type="button" class="stnr-text-btn" id="stnr-hub-refresh-chars">刷新同步</button>
+          <h3 class="stnr-cfg-title">本书角色外貌记忆库</h3>
+          <button type="button" class="stnr-text-btn" id="stnr-hub-refresh-chars">刷新</button>
         </div>
-        <p class="stnr-cfg-hint">自动合并柏宝绘只读角色库（<code>global</code> 标记为锁定，AI 改不动）与本书 AI 建档 / 永久变化记录；生成时仅回放当前章之前的记录，避免剧透后期外貌变化。</p>
+        <p class="stnr-cfg-hint">手动维护本书角色固定外貌 tag；写词时会自动作为参考传给大模型（勾选锁定可防止覆盖）。</p>
         <div class="stnr-char-lib-list" id="stnr-hub-char-lib-list"></div>
         <div class="stnr-style-add">
           <div class="stnr-cfg-two-col">
@@ -326,10 +278,10 @@
       <!-- 7. Style Presets (Fallback Only) -->
       <section class="stnr-cfg-card">
         <div class="stnr-cfg-head">
-          <h3 class="stnr-cfg-title">画风预设（仅斜杠兜底用）</h3>
+          <h3 class="stnr-cfg-title">画风预设（可选后缀）</h3>
           <button type="button" class="stnr-text-btn" id="stnr-style-reset">恢复内置</button>
         </div>
-        <p class="stnr-cfg-hint">注意：调用柏宝绘 API v1 时不会附加这里的画风后缀（画师串与质量词由柏宝绘后端自动添加）；此处仅用于自定义斜杠命令兜底。</p>
+        <p class="stnr-cfg-hint">默认选择「不附加」，避免与 st-chatu8 内置画风预设冲突；需要时可在生图弹窗手动附加。</p>
         <div class="stnr-style-list" id="stnr-style-list"></div>
         <div class="stnr-style-add">
           <input type="text" id="stnr-style-new-name" class="stnr-input" placeholder="新画风名称（如：复古胶片）" />
@@ -346,7 +298,7 @@
         </div>
 
         <details class="stnr-advanced-box" open>
-          <summary>运行日志（实时记录生成 tag / 解析 / 角色库 / 柏宝绘进度与错误码）</summary>
+          <summary>运行日志（实时记录生成 tag / st-chatu8 事件 / 改词 / 出图状态）</summary>
           <div class="stnr-advanced-body">
             <div class="stnr-log-actions">
               <button type="button" class="stnr-btn stnr-sm-btn" id="stnr-hub-log-copy">复制全部日志</button>
@@ -357,7 +309,7 @@
         </details>
 
         <details class="stnr-advanced-box">
-          <summary>自定义斜杠命令兜底（仅未安装柏宝绘 API v1 时使用）</summary>
+          <summary>自定义斜杠命令兜底（仅未启用 st-chatu8 时使用）</summary>
           <div class="stnr-advanced-body">
             <div class="stnr-field">
               <div class="stnr-field-label">自定义单图斜杠命令（支持 {{prompt}}）</div>
@@ -728,13 +680,35 @@
     </div>
   </div>
 
-  <!-- Fullscreen Illustration Lightbox -->
+  <!-- Fullscreen Illustration Lightbox (with ‹ / › history, Redraw & Tag Modify) -->
   <div class="stnr-modal-backdrop stnr-lightbox-backdrop" id="stnr-lightbox" hidden>
     <div class="stnr-lightbox-card">
-      <img id="stnr-lightbox-img" alt="章节插图预览" />
+      <div class="stnr-lightbox-media">
+        <img id="stnr-lightbox-img" alt="章节插图预览" />
+        <button type="button" class="stnr-ill-side-btn is-prev is-lg" id="stnr-lightbox-side-prev" title="上一版" aria-label="上一版" hidden>‹</button>
+        <button type="button" class="stnr-ill-side-btn is-next is-lg" id="stnr-lightbox-side-next" title="下一版" aria-label="下一版" hidden>›</button>
+        <span class="stnr-ill-ver-badge stnr-num" id="stnr-lightbox-side-badge" hidden>1 / 1</span>
+      </div>
       <div class="stnr-lightbox-meta">
+        <div class="stnr-lightbox-head">
+          <div class="stnr-lightbox-ver-nav" id="stnr-lightbox-ver-nav" hidden>
+            <button type="button" class="stnr-ver-btn" id="stnr-lightbox-prev-ver" title="上一版">‹</button>
+            <span class="stnr-num" id="stnr-lightbox-ver-label">1 / 1</span>
+            <button type="button" class="stnr-ver-btn" id="stnr-lightbox-next-ver" title="下一版">›</button>
+          </div>
+          <span class="stnr-lightbox-status" id="stnr-lightbox-status"></span>
+        </div>
         <div class="stnr-lightbox-prompt" id="stnr-lightbox-prompt"></div>
+        <div class="stnr-lightbox-modify" id="stnr-lightbox-modify" hidden>
+          <input type="text" id="stnr-lightbox-modify-input" class="stnr-input" placeholder="输入改词需求（如：换成夜景、改成微笑近景）" />
+          <div class="stnr-lightbox-modify-actions">
+            <button type="button" class="stnr-btn stnr-sm-btn" id="stnr-lightbox-modify-cancel">取消</button>
+            <button type="button" class="stnr-btn stnr-sm-btn stnr-btn-primary" id="stnr-lightbox-modify-apply">改词并重绘</button>
+          </div>
+        </div>
         <div class="stnr-lightbox-actions">
+          <button type="button" class="stnr-btn" id="stnr-lightbox-redraw">重绘</button>
+          <button type="button" class="stnr-btn" id="stnr-lightbox-edit-tag">改词</button>
           <button type="button" class="stnr-btn" id="stnr-lightbox-jump">回跳段落</button>
           <button type="button" class="stnr-btn" id="stnr-lightbox-delete">删除配图</button>
           <button type="button" class="stnr-btn stnr-btn-primary" id="stnr-lightbox-close">关闭</button>

@@ -7,8 +7,9 @@
  *  - Flicker-free CSS multi-column slide pagination (is-measuring + stride + fragment count)
  *  - Current-screen / current-page auto-capture, native text selection mini-bubble,
  *    and double-click / double-tap paragraph selection modal
- *  - Generic multi-provider image extension selector (no hardcoded vendor plugin),
- *    multi-select character references, plugin-managed style presets, background queue
+ *  - Native event-driven st-chatu8 (damoshen123/st-chatu8) integration with
+ *    simple mode / plugin preset mode switching, inline paragraph anchoring,
+ *    redraw, tag modify, and ‹ / › version history switching
  *  - TXT (auto encoding) & zero-dependency EPUB import
  *  - Manual update checker & updater targeting `main` branch
  */
@@ -22,22 +23,22 @@ import {
 } from './modules/chapter-parser.js';
 import { addBookmark, listBookmarks, removeBookmark } from './modules/bookmarks.js';
 import {
-  BAIBAI_PROVIDER_ID,
+  CHATU8_PROVIDER_ID,
   enqueueBackgroundTask,
   generateChapterIllustration,
-  getActiveProviderCharacters,
   getActiveProviderStatus,
   getAllBookIllustrations,
   getAvailableImageProviders,
-  getBaiBaiApi,
   getChapterIllustrations,
   getPendingGenerationCount,
   getProviderInventory,
-  initBaiBaiListener,
+  initChatu8Listener,
   isQueueRateLimitPaused,
+  redrawChapterIllustration,
   registerImageProvider,
   removeChapterIllustration,
   resolveActiveImageProvider,
+  switchIllustrationVersion,
 } from './modules/image-provider.js';
 import {
   clearLogs,
@@ -49,13 +50,12 @@ import {
   logWarn,
 } from './modules/logger.js';
 import {
-  DEFAULT_NOVELAI_V5_SPEC,
-  DEFAULT_NOVELAI_V5_THINKING,
   DEFAULT_SIMPLE_PROMPT_TEMPLATE,
   buildEditablePromptOutput,
   formatPromptForSlashFallback,
   generateTagPlanFromProse,
   looksLikeRawProse,
+  modifyTagWithChatu8,
   parseEditablePromptText,
 } from './modules/prompt-builder.js';
 import {
@@ -95,7 +95,6 @@ import {
   getSavedProgressFallback,
   listBookBackups,
   pickLatestProgress,
-  recordBookCharChanges,
   removeBookFromRegistry,
   removeManualBookCharacter,
   saveCurrentChat,
@@ -1306,12 +1305,80 @@ function createIllustrationCard(ill, chapterTitle, defaultCollapse) {
     }
   });
 
+  const media = document.createElement('div');
+  media.className = 'stnr-ill-media';
+  media.appendChild(img);
+
+  const verCount = Array.isArray(ill.versions) ? ill.versions.length : 1;
+  if (verCount > 1) {
+    const curVer = (typeof ill.activeVersionIndex === 'number' ? ill.activeVersionIndex : verCount - 1) + 1;
+    const prevBtn = document.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.className = 'stnr-ill-side-btn is-prev';
+    prevBtn.textContent = '‹';
+    prevBtn.title = '上一版';
+    prevBtn.setAttribute('aria-label', '上一版');
+    prevBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const updated = await switchIllustrationVersion(ill.chapterId, ill.id, { delta: -1 });
+      if (updated) await afterIllustrationChanged(ill.chapterId);
+    });
+
+    const nextBtn = document.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.className = 'stnr-ill-side-btn is-next';
+    nextBtn.textContent = '›';
+    nextBtn.title = '下一版';
+    nextBtn.setAttribute('aria-label', '下一版');
+    nextBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const updated = await switchIllustrationVersion(ill.chapterId, ill.id, { delta: 1 });
+      if (updated) await afterIllustrationChanged(ill.chapterId);
+    });
+
+    const verBadge = document.createElement('span');
+    verBadge.className = 'stnr-ill-ver-badge stnr-num';
+    verBadge.textContent = `${curVer} / ${verCount}`;
+
+    media.append(prevBtn, nextBtn, verBadge);
+  }
+
   const cap = document.createElement('figcaption');
   const txt = document.createElement('span');
+  txt.className = 'stnr-ill-caption-text';
   txt.textContent = (ill.rawSelection || ill.prompt || '章节配图').slice(0, 48);
-  txt.style.overflow = 'hidden';
-  txt.style.textOverflow = 'ellipsis';
-  txt.style.whiteSpace = 'nowrap';
+
+  const actions = document.createElement('div');
+  actions.className = 'stnr-ill-card-actions';
+
+  const redrawBtn = document.createElement('button');
+  redrawBtn.type = 'button';
+  redrawBtn.className = 'stnr-text-btn';
+  redrawBtn.textContent = '重绘';
+  redrawBtn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    redrawBtn.disabled = true;
+    redrawBtn.textContent = '重绘中';
+    try {
+      await redrawChapterIllustration(ill.chapterId, ill.id);
+      await afterIllustrationChanged(ill.chapterId);
+      showToast('已重绘并保留历史版本');
+    } catch (err) {
+      showToast(`重绘失败：${err?.message || String(err)}`);
+    } finally {
+      redrawBtn.disabled = false;
+      redrawBtn.textContent = '重绘';
+    }
+  });
+
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'stnr-text-btn';
+  editBtn.textContent = '改词';
+  editBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openLightbox(ill, { openModify: true });
+  });
 
   const del = document.createElement('button');
   del.type = 'button';
@@ -1324,8 +1391,9 @@ function createIllustrationCard(ill, chapterTitle, defaultCollapse) {
     showToast('已移除配图');
   });
 
-  cap.append(txt, del);
-  card.append(img, cap);
+  actions.append(redrawBtn, editBtn, del);
+  cap.append(txt, actions);
+  card.append(media, cap);
   return card;
 }
 
@@ -1438,13 +1506,35 @@ function handleNativeSelectionChange() {
     range.startContainer.nodeType === 1
       ? range.startContainer
       : range.startContainer.parentElement;
+  const endEl =
+    range.endContainer.nodeType === 1
+      ? range.endContainer
+      : range.endContainer.parentElement;
   const canvas = rootEl.querySelector('#stnr-canvas');
-  if (!startEl || !canvas?.contains(startEl)) {
+  if ((!startEl || !canvas?.contains(startEl)) && (!endEl || !canvas?.contains(endEl))) {
     hideSelectionBubble();
     return;
   }
 
-  const block = startEl.closest('.stnr-para-block');
+  const startBlock = startEl?.closest?.('.stnr-para-block') || null;
+  let block = endEl?.closest?.('.stnr-para-block') || null;
+  if (block && startBlock && block !== startBlock && range.endOffset === 0) {
+    let prev = block.previousElementSibling;
+    while (prev && !prev.classList?.contains('stnr-para-block')) {
+      prev = prev.previousElementSibling;
+    }
+    if (prev && canvas.contains(prev)) block = prev;
+  }
+  if (!block) block = startBlock;
+  if (!block) {
+    const allBlocks = canvas.querySelectorAll('.stnr-para-block');
+    for (let i = allBlocks.length - 1; i >= 0; i--) {
+      if (range.intersectsNode(allBlocks[i])) {
+        block = allBlocks[i];
+        break;
+      }
+    }
+  }
   const paraIdx = block ? Number(block.dataset.paraIndex) : null;
   const chapterIndex = block ? Number(block.dataset.chapterIndex) : state.currentIndex;
 
@@ -1802,7 +1892,7 @@ async function runSilentAutoPrefetch({ chapterIndex, units, maxImages, dedupKey,
   if (!provider) {
     const pref = channel === 'chapter' ? reader.chapterImageAdapterId || 'same' : reader.activeImageAdapterId || 'auto';
     const inv = getProviderInventory(ctx);
-    logDebug('自动预生成', `跳过（${reasonLabel}）：未检测到可用的生图接口 (通道=${channel}, 设置=${pref}, 柏宝绘=${inv.baiBaiDetected})`);
+    logDebug('自动预生成', `跳过（${reasonLabel}）：未检测到可用的生图接口 (通道=${channel}, 设置=${pref}, st-chatu8=${inv.chatu8Enabled ? '已启用' : inv.chatu8Installed ? '未开启' : '未安装'})`);
     return;
   }
   const status = await getActiveProviderStatus(provider.id, ctx, channel);
@@ -1811,16 +1901,15 @@ async function runSilentAutoPrefetch({ chapterIndex, units, maxImages, dedupKey,
     return;
   }
   if (isQueueRateLimitPaused()) {
-    logDebug('自动预生成', `跳过（${reasonLabel}）：当前处于 rate_limited 退避暂停中`);
+    logDebug('自动预生成', `跳过（${reasonLabel}）：当前处于限流退避暂停中`);
     return;
   }
 
   enqueueBackgroundTask(
     async (onProgress) => {
       const bookMeta = ensureBookMetadata(ctx);
-      const globalChars = provider.isBaiBaiV1 ? await getActiveProviderCharacters(provider.id, ctx) : [];
       const firstLine = typeof units[0]?.paraIdx === 'number' ? units[0].paraIdx : null;
-      const snap = computeBookCharSnapshotBeforeChapter(bookMeta, chapterIndex, globalChars, {
+      const snap = computeBookCharSnapshotBeforeChapter(bookMeta, chapterIndex, [], {
         currentChapterId: chapter.chapterId,
         beforeSourceLine: firstLine,
       });
@@ -1835,32 +1924,25 @@ async function runSilentAutoPrefetch({ chapterIndex, units, maxImages, dedupKey,
         chapterTitle: chapter.title,
         contextText: contextText || contextUnits.map((u) => u.text).join('\n'),
         libraryEntries: snap.entries,
-        lockedNames: snap.lockedNames,
         channel: maxImages > 1 ? 'chapter' : 'single',
-        minImages: 1,
         maxImages,
-        isBaiBaiNai: provider.isBaiBaiV1 ? status.backend === 'nai' : reader.promptOutputFormat === 'json',
         onStep: (_k, msg) => onProgress?.(msg),
         ctx,
       });
 
-      if (plan.changes.length) {
-        const savedCount = recordBookCharChanges(bookMeta, chapter.chapterId, chapterIndex, plan.changes, snap.lockedNames);
-        if (savedCount > 0) {
-          await saveCurrentChat(ctx);
-          logInfo('角色库', `自动预生成已记录 ${savedCount} 条角色外貌记忆`);
-        }
-      }
-
-      const items = plan.images.map((it) => ({
-        paragraphIndex: typeof it.sourceLine === 'number' ? it.sourceLine : units[0].paraIdx,
-        rawSelection: units.find((u) => u.paraIdx === it.sourceLine)?.text || units[0].text,
-        tag: it.tag,
-        nl: it.nl || '',
-        negative: it.negative || '',
-        characters: it.characters || [],
-        size: it.size,
-      }));
+      const lastUnit = units[units.length - 1] || units[0];
+      const items = plan.images.map((it) => {
+        const line = typeof it.sourceLine === 'number' && Number.isFinite(it.sourceLine) && it.sourceLine >= 0
+          ? it.sourceLine
+          : lastUnit.paraIdx;
+        return {
+          paragraphIndex: line,
+          rawSelection: units.find((u) => u.paraIdx === line)?.text || lastUnit.text,
+          tag: it.tag,
+          negative: it.negative || '',
+          size: it.size,
+        };
+      });
 
       return generateChapterIllustration(
         {
@@ -1870,9 +1952,7 @@ async function runSilentAutoPrefetch({ chapterIndex, units, maxImages, dedupKey,
           paragraphIndex: items[0].paragraphIndex,
           rawSelection: items[0].rawSelection,
           prompt: items[0].tag,
-          nl: items[0].nl,
           negativePrompt: items[0].negative,
-          characters: items[0].characters,
           size: items[0].size,
           promptItems: items.length > 1 ? items : null,
           providerId: provider.id,
@@ -1971,8 +2051,8 @@ function populateProviderSelect(selectEl, channel = 'single') {
 
   const autoOpt = document.createElement('option');
   autoOpt.value = 'auto';
-  const baiBaiReady = providers.some((p) => p.id === BAIBAI_PROVIDER_ID && p.available);
-  autoOpt.textContent = baiBaiReady ? '自动（柏宝绘 API v1）' : '自动（当前未检测到柏宝绘）';
+  const chatu8Ready = providers.some((p) => p.id === CHATU8_PROVIDER_ID && p.available);
+  autoOpt.textContent = chatu8Ready ? '自动（st-chatu8）' : '自动（待启用 st-chatu8）';
   selectEl.appendChild(autoOpt);
 
   for (const p of providers) {
@@ -1980,8 +2060,8 @@ function populateProviderSelect(selectEl, channel = 'single') {
     if (!isChapter && p.id === 'custom:chapter') continue;
     const opt = document.createElement('option');
     opt.value = p.id;
-    const tag = p.isBaiBaiV1 ? 'API v1' : p.kind === 'custom-slash' ? '斜杠兜底' : '已注册';
-    opt.textContent = `[${tag}] ${p.name}${p.available ? '' : '（待配置）'}`;
+    const tag = p.isChatu8 ? '事件总线' : p.kind === 'custom-slash' ? '斜杠兜底' : '已注册';
+    opt.textContent = `[${tag}] ${p.name}${p.available ? '' : '（待启用）'}`;
     selectEl.appendChild(opt);
   }
 
@@ -2031,14 +2111,13 @@ async function renderCharacterLibraryUI() {
   if (!listEl) return;
   const ctx = getSTContext();
   const bookMeta = ensureBookMetadata(ctx);
-  const globalChars = getBaiBaiApi() ? await getActiveProviderCharacters(BAIBAI_PROVIDER_ID, ctx) : [];
-  const snap = computeBookCharSnapshotBeforeChapter(bookMeta, Infinity, globalChars);
+  const snap = computeBookCharSnapshotBeforeChapter(bookMeta, Infinity, []);
   listEl.textContent = '';
 
   if (!snap.entries.length) {
     const empty = document.createElement('div');
     empty.className = 'stnr-cfg-hint';
-    empty.textContent = '暂无角色记录。连接柏宝绘后会自动只读同步其角色库，或在生成 tag 时由 AI 自动建档。';
+    empty.textContent = '暂无本书角色记录，可在下方手动添加固定外貌 tag。';
     listEl.appendChild(empty);
     return;
   }
@@ -2057,14 +2136,14 @@ async function renderCharacterLibraryUI() {
 
     const srcBadge = document.createElement('span');
     srcBadge.className = 'stnr-char-lib-tag';
-    srcBadge.textContent = ch.fromBaiBai ? '柏宝绘只读' : ch.source === 'ai' ? '本书 AI 建档' : '本书手动';
+    srcBadge.textContent = ch.source === 'ai' ? '本书 AI 记录' : '本书手动';
     head.appendChild(srcBadge);
 
     const isLocked = snap.lockedNames.has(ch.name) || ch.locked || ch.scope === 'global';
     if (isLocked) {
       const lockBadge = document.createElement('span');
       lockBadge.className = 'stnr-char-lib-tag is-locked';
-      lockBadge.textContent = ch.scope === 'global' ? '全局锁定' : '已锁定';
+      lockBadge.textContent = '已锁定';
       head.appendChild(lockBadge);
     }
 
@@ -2080,34 +2159,32 @@ async function renderCharacterLibraryUI() {
     main.append(head, desc);
     row.appendChild(main);
 
-    if (!ch.fromBaiBai) {
-      const actions = document.createElement('div');
-      actions.className = 'stnr-char-lib-actions';
+    const actions = document.createElement('div');
+    actions.className = 'stnr-char-lib-actions';
 
-      const lockBtn = document.createElement('button');
-      lockBtn.type = 'button';
-      lockBtn.className = 'stnr-text-btn';
-      lockBtn.textContent = isLocked ? '解锁' : '锁定';
-      lockBtn.addEventListener('click', async () => {
-        upsertManualBookCharacter(bookMeta, { ...ch, locked: !isLocked });
-        await saveCurrentChat(ctx);
-        renderCharacterLibraryUI();
-      });
+    const lockBtn = document.createElement('button');
+    lockBtn.type = 'button';
+    lockBtn.className = 'stnr-text-btn';
+    lockBtn.textContent = isLocked ? '解锁' : '锁定';
+    lockBtn.addEventListener('click', async () => {
+      upsertManualBookCharacter(bookMeta, { ...ch, locked: !isLocked });
+      await saveCurrentChat(ctx);
+      renderCharacterLibraryUI();
+    });
 
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'stnr-text-btn';
-      delBtn.textContent = '删除';
-      delBtn.addEventListener('click', async () => {
-        removeManualBookCharacter(bookMeta, ch.name, { removeDeltas: true });
-        await saveCurrentChat(ctx);
-        renderCharacterLibraryUI();
-        showToast(`已移除角色记忆：${ch.name}`);
-      });
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'stnr-text-btn';
+    delBtn.textContent = '删除';
+    delBtn.addEventListener('click', async () => {
+      removeManualBookCharacter(bookMeta, ch.name, { removeDeltas: true });
+      await saveCurrentChat(ctx);
+      renderCharacterLibraryUI();
+      showToast(`已移除角色记忆：${ch.name}`);
+    });
 
-      actions.append(lockBtn, delBtn);
-      row.appendChild(actions);
-    }
+    actions.append(lockBtn, delBtn);
+    row.appendChild(actions);
     listEl.appendChild(row);
   }
 }
@@ -2135,27 +2212,23 @@ async function refreshHubProvidersUI() {
   };
   bindVal('#stnr-hub-orientation-lock', reader.promptOrientationLock || 'auto');
   bindVal('#stnr-hub-chat-img-format', reader.chatMessageImageFormat || 'markdown');
-  bindVal('#stnr-hub-assembly-mode', reader.promptAssemblyMode || 'independent');
-  bindVal('#stnr-hub-cast-mode', reader.promptCastMode || 'auto');
-  bindVal('#stnr-hub-prompt-output-format', reader.promptOutputFormat || 'json');
+  bindVal('#stnr-hub-chatu8-start-tag', reader.chatu8StartTag || '');
+  bindVal('#stnr-hub-chatu8-end-tag', reader.chatu8EndTag || '');
+  bindVal('#stnr-hub-prompt-output-format', reader.promptOutputFormat || 'tags');
   bindVal('#stnr-hub-prompt-wrapper-mode', reader.promptWrapperMode || 'none');
   bindVal('#stnr-hub-custom-wrapper', reader.customPromptWrapper || '');
   bindVal('#stnr-hub-max-single', String(reader.promptMaxImagesSingle || 1));
   bindVal('#stnr-hub-max-chapter', String(reader.promptMaxImagesChapter || 4));
-  bindVal('#stnr-hub-retry-count', String(reader.promptRetryCount ?? 1));
   bindVal('#stnr-hub-prefetch-chapter-count', String(reader.autoPrefetchNextChapterCount || 2));
   bindVal('#stnr-hub-prefetch-page-interval', String(reader.autoPrefetchPageInterval || 5));
   bindVal('#stnr-hub-prefetch-page-count', String(reader.autoPrefetchPageCount || 1));
-  const promptMode = reader.promptMode === 'v5' ? 'v5' : 'simple';
+  const promptMode = reader.promptMode === 'chatu8' ? 'chatu8' : 'simple';
   bindVal('#stnr-hub-prompt-mode', promptMode);
   bindVal('#stnr-hub-prompt-simple', reader.promptSimpleText || DEFAULT_SIMPLE_PROMPT_TEMPLATE);
-  bindVal('#stnr-hub-prompt-spec', reader.promptSpecText || DEFAULT_NOVELAI_V5_SPEC);
-  bindVal('#stnr-hub-prompt-thinking', reader.promptThinkingText || DEFAULT_NOVELAI_V5_THINKING);
-  bindVal('#stnr-hub-prompt-jailbreak', reader.promptJailbreakText || '');
   const simpleWrap = rootEl.querySelector('#stnr-hub-simple-wrap');
-  const v5Wrap = rootEl.querySelector('#stnr-hub-v5-wrap');
+  const chatu8Wrap = rootEl.querySelector('#stnr-hub-chatu8-wrap');
   if (simpleWrap) simpleWrap.hidden = promptMode !== 'simple';
-  if (v5Wrap) v5Wrap.hidden = promptMode !== 'v5';
+  if (chatu8Wrap) chatu8Wrap.hidden = promptMode !== 'chatu8';
 
   const wrapField = rootEl.querySelector('#stnr-hub-custom-wrapper-field');
   if (wrapField) wrapField.hidden = (reader.promptWrapperMode || 'none') !== 'custom';
@@ -2171,7 +2244,12 @@ async function refreshHubProvidersUI() {
     }
   }
   if (invHint) {
-    invHint.textContent = `柏宝绘 API v1：${inv.baiBaiDetected ? '已检测' : '未检测到'} · 共 ${inv.allSlashCommands.length} 个酒馆斜杠命令可用于手动兜底补全。`;
+    const c8State = inv.chatu8Enabled
+      ? `已启用（${inv.chatu8Backend}）`
+      : inv.chatu8Installed
+        ? '已安装但未开启 scriptEnabled'
+        : '未检测到';
+    invHint.textContent = `st-chatu8：${c8State} · 共 ${inv.allSlashCommands.length} 个酒馆斜杠命令可用于手动兜底补全。`;
   }
 
   const singleStatus = await getActiveProviderStatus(null, undefined, 'single');
@@ -2290,12 +2368,14 @@ export async function openSelectionModal(opts = null) {
   let defaultPreset = 'context';
   if (anchor === null || anchor === undefined || !lines[anchor]?.trim()) {
     if (state.selPageIndices.length > 0) {
-      anchor = state.selPageIndices[0];
+      anchor = state.selPageIndices[state.selPageIndices.length - 1];
       defaultPreset = 'page';
     } else {
       anchor = nonEmptyIndices[0];
       defaultPreset = 'context';
     }
+  } else if (nativeSelected) {
+    defaultPreset = 'current';
   }
   state.selAnchorIdx = anchor;
   state.selOverridePrompt = nativeSelected;
@@ -2361,8 +2441,7 @@ async function refreshSelectionProviderStatus() {
 
   const ctx = getSTContext();
   const bookMeta = ensureBookMetadata(ctx);
-  const globalChars = status.isBaiBaiV1 ? await getActiveProviderCharacters(preferredId, ctx, channel) : [];
-  const snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, globalChars);
+  const snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, []);
   state.selAvailableChars = snap.entries;
   renderCharacterChips(charBox, state.selAvailableChars, state.selCharIds);
 }
@@ -2468,10 +2547,48 @@ function closeSelectionModal() {
 /* Lightbox & TXT/EPUB Import Modal                                           */
 /* -------------------------------------------------------------------------- */
 
-function openLightbox(ill) {
+function syncLightboxView(ill) {
+  if (!ill || !rootEl) return;
   state.lightboxItem = ill;
-  rootEl.querySelector('#stnr-lightbox-img').src = ill.dataUrl;
-  rootEl.querySelector('#stnr-lightbox-prompt').textContent = ill.rawSelection || ill.prompt || '';
+  rootEl.querySelector('#stnr-lightbox-img').src = ill.dataUrl || '';
+  rootEl.querySelector('#stnr-lightbox-prompt').textContent = ill.prompt || ill.rawSelection || '';
+  const statusEl = rootEl.querySelector('#stnr-lightbox-status');
+  if (statusEl) {
+    const backend = ill.backendMeta?.backend ? `后端：${ill.backendMeta.backend}` : '';
+    statusEl.textContent = backend;
+  }
+  const verCount = Array.isArray(ill.versions) ? ill.versions.length : 1;
+  const cur = (typeof ill.activeVersionIndex === 'number' ? ill.activeVersionIndex : verCount - 1) + 1;
+  const showVer = verCount > 1;
+  const verText = `${cur} / ${verCount}`;
+
+  const sidePrev = rootEl.querySelector('#stnr-lightbox-side-prev');
+  const sideNext = rootEl.querySelector('#stnr-lightbox-side-next');
+  const sideBadge = rootEl.querySelector('#stnr-lightbox-side-badge');
+  if (sidePrev) sidePrev.hidden = !showVer;
+  if (sideNext) sideNext.hidden = !showVer;
+  if (sideBadge) {
+    sideBadge.textContent = verText;
+    sideBadge.hidden = !showVer;
+  }
+
+  const verNav = rootEl.querySelector('#stnr-lightbox-ver-nav');
+  const verLabel = rootEl.querySelector('#stnr-lightbox-ver-label');
+  if (verNav && verLabel) {
+    verLabel.textContent = verText;
+    verNav.hidden = !showVer;
+  }
+}
+
+function openLightbox(ill, { openModify = false } = {}) {
+  syncLightboxView(ill);
+  const modBox = rootEl.querySelector('#stnr-lightbox-modify');
+  const modInp = rootEl.querySelector('#stnr-lightbox-modify-input');
+  if (modBox) modBox.hidden = !openModify;
+  if (modInp) {
+    modInp.value = '';
+    if (openModify) setTimeout(() => modInp.focus(), 40);
+  }
   rootEl.querySelector('#stnr-lightbox').hidden = false;
 }
 
@@ -2479,6 +2596,8 @@ function closeLightbox() {
   state.lightboxItem = null;
   const lb = rootEl?.querySelector('#stnr-lightbox');
   if (lb) lb.hidden = true;
+  const modBox = rootEl?.querySelector('#stnr-lightbox-modify');
+  if (modBox) modBox.hidden = true;
 }
 
 export async function openImportModal() {
@@ -2685,7 +2804,7 @@ function bindEvents() {
   // Hub plugin connection & categorized settings controls
   el.querySelector('#stnr-hub-refresh-providers').addEventListener('click', () => {
     refreshHubProvidersUI();
-    showToast('已刷新柏宝绘 API v1 状态与角色库');
+    showToast('已刷新 st-chatu8 连接状态');
   });
   el.querySelector('#stnr-hub-provider-select').addEventListener('change', (e) => {
     updateReaderSettings({ activeImageAdapterId: e.target.value });
@@ -2700,6 +2819,12 @@ function bindEvents() {
   });
   el.querySelector('#stnr-hub-chat-img-format')?.addEventListener('change', (e) => {
     updateReaderSettings({ chatMessageImageFormat: e.target.value });
+  });
+  el.querySelector('#stnr-hub-chatu8-start-tag')?.addEventListener('change', (e) => {
+    updateReaderSettings({ chatu8StartTag: e.target.value.trim() });
+  });
+  el.querySelector('#stnr-hub-chatu8-end-tag')?.addEventListener('change', (e) => {
+    updateReaderSettings({ chatu8EndTag: e.target.value.trim() });
   });
   el.querySelector('#stnr-hub-custom-single-cmd').addEventListener('change', (e) => {
     updateReaderSettings({ customSingleCommand: e.target.value.trim() });
@@ -2727,13 +2852,7 @@ function bindEvents() {
     updateReaderSettings({ autoPrefetchPageCount: n });
   });
 
-  // Prompt spec, assembly, cast mode, retry, and thinking/jailbreak
-  el.querySelector('#stnr-hub-assembly-mode')?.addEventListener('change', (e) => {
-    updateReaderSettings({ promptAssemblyMode: e.target.value });
-  });
-  el.querySelector('#stnr-hub-cast-mode')?.addEventListener('change', (e) => {
-    updateReaderSettings({ promptCastMode: e.target.value });
-  });
+  // Prompt mode & wrapper controls
   el.querySelector('#stnr-hub-prompt-output-format')?.addEventListener('change', (e) => {
     updateReaderSettings({ promptOutputFormat: e.target.value });
   });
@@ -2756,18 +2875,13 @@ function bindEvents() {
     e.target.value = String(n);
     updateReaderSettings({ promptMaxImagesChapter: n });
   });
-  el.querySelector('#stnr-hub-retry-count')?.addEventListener('change', (e) => {
-    const n = Math.max(0, Math.min(3, Math.floor(Number(e.target.value) || 0)));
-    e.target.value = String(n);
-    updateReaderSettings({ promptRetryCount: n });
-  });
   el.querySelector('#stnr-hub-prompt-mode')?.addEventListener('change', (e) => {
-    const mode = e.target.value === 'v5' ? 'v5' : 'simple';
+    const mode = e.target.value === 'chatu8' ? 'chatu8' : 'simple';
     updateReaderSettings({ promptMode: mode });
     const simpleWrap = el.querySelector('#stnr-hub-simple-wrap');
-    const v5Wrap = el.querySelector('#stnr-hub-v5-wrap');
+    const chatu8Wrap = el.querySelector('#stnr-hub-chatu8-wrap');
     if (simpleWrap) simpleWrap.hidden = mode !== 'simple';
-    if (v5Wrap) v5Wrap.hidden = mode !== 'v5';
+    if (chatu8Wrap) chatu8Wrap.hidden = mode !== 'chatu8';
   });
   el.querySelector('#stnr-hub-prompt-simple')?.addEventListener('change', (e) => {
     const val = e.target.value.trim();
@@ -2778,29 +2892,6 @@ function bindEvents() {
     const area = el.querySelector('#stnr-hub-prompt-simple');
     if (area) area.value = DEFAULT_SIMPLE_PROMPT_TEMPLATE;
     showToast('已恢复默认简洁直出模板');
-  });
-  el.querySelector('#stnr-hub-prompt-spec')?.addEventListener('change', (e) => {
-    const val = e.target.value.trim();
-    updateReaderSettings({ promptSpecText: val === DEFAULT_NOVELAI_V5_SPEC.trim() ? '' : val });
-  });
-  el.querySelector('#stnr-hub-reset-spec')?.addEventListener('click', () => {
-    updateReaderSettings({ promptSpecText: '' });
-    const specArea = el.querySelector('#stnr-hub-prompt-spec');
-    if (specArea) specArea.value = DEFAULT_NOVELAI_V5_SPEC;
-    showToast('已恢复默认 NovelAI 4.5/V5 规范');
-  });
-  el.querySelector('#stnr-hub-prompt-thinking')?.addEventListener('change', (e) => {
-    const val = e.target.value.trim();
-    updateReaderSettings({ promptThinkingText: val === DEFAULT_NOVELAI_V5_THINKING.trim() ? '' : val });
-  });
-  el.querySelector('#stnr-hub-reset-thinking')?.addEventListener('click', () => {
-    updateReaderSettings({ promptThinkingText: '' });
-    const thinkArea = el.querySelector('#stnr-hub-prompt-thinking');
-    if (thinkArea) thinkArea.value = DEFAULT_NOVELAI_V5_THINKING;
-    showToast('已恢复默认思考清单');
-  });
-  el.querySelector('#stnr-hub-prompt-jailbreak')?.addEventListener('change', (e) => {
-    updateReaderSettings({ promptJailbreakText: e.target.value.trim() });
   });
 
   // Character memory library CRUD
@@ -3253,8 +3344,6 @@ function bindEvents() {
     const reader = ensureExtensionSettings(ctx).reader;
     const channel = getCurrentSelectionChannel();
     const providerId = el.querySelector('#stnr-img-provider-select').value;
-    const status = await getActiveProviderStatus(providerId, ctx, channel);
-    const isBaiBaiNai = status.isBaiBaiV1 ? status.backend === 'nai' : reader.promptOutputFormat === 'json';
 
     const genPromptBtn = el.querySelector('#stnr-btn-gen-prompt');
     const metaEl = el.querySelector('#stnr-prompt-parse-meta');
@@ -3269,31 +3358,12 @@ function bindEvents() {
     if (genPromptBtn) genPromptBtn.disabled = true;
 
     try {
-      const isV5Mode = reader.promptMode === 'v5';
       const bookMeta = ensureBookMetadata(ctx);
-      let snap = { entries: [], lockedNames: new Set(), deltaCount: 0, sameChapterApplied: 0 };
-      if (isV5Mode) {
-        setGenStep('memory', '正在读取柏宝绘角色库并回放当前章之前的角色记忆…');
-        const globalChars = status.isBaiBaiV1 ? await getActiveProviderCharacters(providerId, ctx, channel) : [];
-        const firstParaIdx = typeof selectedUnits[0]?.paraIdx === 'number' ? selectedUnits[0].paraIdx : null;
-        snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, globalChars, {
-          currentChapterId: ch.chapterId,
-          beforeSourceLine: firstParaIdx,
-        });
-        logInfo(
-          '角色库',
-          `已合并 ${snap.entries.length} 个角色（锁定 ${snap.lockedNames.size} 个 · 回放 ${snap.deltaCount} 章增量${snap.sameChapterApplied ? ` · 含本章 ${snap.sameChapterApplied} 条` : ''}）`,
-        );
-      } else {
-        setGenStep('memory', '简洁直出模式：跳过繁琐建档，直接准备正文…');
-        // Still pass book/BaiBai character reference tags softly if any exist
-        const globalChars = status.isBaiBaiV1 ? await getActiveProviderCharacters(providerId, ctx, channel) : [];
-        const firstParaIdx = typeof selectedUnits[0]?.paraIdx === 'number' ? selectedUnits[0].paraIdx : null;
-        snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, globalChars, {
-          currentChapterId: ch.chapterId,
-          beforeSourceLine: firstParaIdx,
-        });
-      }
+      const firstParaIdx = typeof selectedUnits[0]?.paraIdx === 'number' ? selectedUnits[0].paraIdx : null;
+      const snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, [], {
+        currentChapterId: ch.chapterId,
+        beforeSourceLine: firstParaIdx,
+      });
 
       const selectedNames = getSelectedCharNames();
       const taskNote = selectedNames.length ? `【用户指定重点关注角色】${selectedNames.join('、')}` : '';
@@ -3304,25 +3374,13 @@ function bindEvents() {
         chapterTitle: ch.title,
         contextText: getNearbyContextText(),
         libraryEntries: snap.entries,
-        lockedNames: snap.lockedNames,
         channel,
-        minImages: 1,
         maxImages: channel === 'chapter' ? Number(reader.promptMaxImagesChapter || 4) : Number(reader.promptMaxImagesSingle || 1),
         taskNote,
-        isBaiBaiNai,
         signal: abortCtrl.signal,
         onStep: (stepKey, msg) => setGenStep(stepKey, msg),
         ctx,
       });
-
-      // Persist AI character changes into this book's chapter delta (skipping locked names)
-      if (res.changes.length > 0) {
-        const saved = recordBookCharChanges(bookMeta, ch.chapterId, state.selChapterIndex, res.changes, snap.lockedNames);
-        if (saved > 0) {
-          await saveCurrentChat(ctx);
-          logInfo('角色库', `已保存 ${saved} 条角色建档/变化到本章记忆`);
-        }
-      }
 
       state.selGeneratedResult = res;
       promptEl.value = res.formattedText || buildEditablePromptOutput(res, reader);
@@ -3330,13 +3388,12 @@ function bindEvents() {
       const summaryParts = res.images.map((it, idx) => {
         const label = it.position || `图${idx + 1}`;
         const ori = it.size === 'landscape' ? '横' : '竖';
-        const chars = it.characters?.length ? `${it.characters.length}人` : '景';
-        return `${label}(${ori}/${chars})`;
+        return `${label}(${ori})`;
       });
-      metaEl.textContent = `已解析 ${res.images.length} 张：${summaryParts.join(' · ')}${res.changes.length ? ` · 角色变更 ${res.changes.length} 条` : ''}`;
+      metaEl.textContent = `已生成 ${res.images.length} 组提示词：${summaryParts.join(' · ')}（来源：${res.parsedAs}）`;
 
       if (thinkBox && thinkText) {
-        if (reader.showThinkingPreview !== false && res.thinking) {
+        if (res.thinking) {
           thinkText.textContent = res.thinking;
           thinkBox.hidden = false;
         } else {
@@ -3345,7 +3402,7 @@ function bindEvents() {
         }
       }
 
-      setGenStep('parse', 'tag 已生成并校验通过，可直接微调后点「② 出图」。');
+      setGenStep('parse', 'tag 已生成，可直接微调后点「② 出图」。');
       return res;
     } catch (err) {
       if (err?.code === 'aborted') {
@@ -3368,7 +3425,7 @@ function bindEvents() {
     }
   });
 
-  // Step 2: Send structured items directly to STBaiBaiImage API v1 (or slash fallback)
+  // Step 2: Send prompt directly to st-chatu8 (or slash fallback)
   el.querySelector('#stnr-btn-img-generate').addEventListener('click', async () => {
     const ch = state.chapters[state.selChapterIndex];
     if (!ch) return;
@@ -3377,8 +3434,8 @@ function bindEvents() {
     const providerId = el.querySelector('#stnr-img-provider-select').value;
     const stylePresetId = el.querySelector('#stnr-style-preset-select').value;
     const useBg = el.querySelector('#stnr-sel-bg-mode').checked;
-    const min = Math.min(state.selStart, state.selEnd);
-    const defaultAnchorParaIdx = state.selUnits[min]?.paraIdx ?? state.selAnchorIdx;
+    const max = Math.max(state.selStart, state.selEnd);
+    const defaultAnchorParaIdx = state.selUnits[max]?.paraIdx ?? state.selAnchorIdx;
     const characterIds = Array.from(state.selCharIds);
     const channel = getCurrentSelectionChannel();
     const rawProse = (state.selRawProse || getSelectedExcerptText() || '').trim();
@@ -3409,19 +3466,24 @@ function bindEvents() {
           ? reader.promptOrientationLock
           : null;
       const reparsed = parseEditablePromptText(promptText, state.selGeneratedResult?.segments || [], {
-        nlOn: reader.promptIncludeNl !== false,
         lockedSize,
       });
       const activeImages = reparsed.images.length ? reparsed.images : parsedResult?.images || [];
       if (!activeImages.length) {
-        setGenStep('parse', '未解析出有效提示词，请检查 JSON 或标签内容。', true);
+        setGenStep('parse', '未解析出有效提示词，请检查标签内容。', true);
         return;
       }
 
-      const resolveParaAnchor = (item) =>
-        typeof item?.sourceLine === 'number' ? item.sourceLine : defaultAnchorParaIdx;
+      const resolveParaAnchor = (item) => {
+        if (activeImages.length === 1 && state.selPreset !== 'chapter') {
+          return defaultAnchorParaIdx;
+        }
+        return typeof item?.sourceLine === 'number' && Number.isFinite(item.sourceLine) && item.sourceLine >= 0
+          ? item.sourceLine
+          : defaultAnchorParaIdx;
+      };
 
-      const isSlashFallback = provider && !provider.isBaiBaiV1 && provider.kind === 'custom-slash';
+      const isSlashFallback = provider && provider.kind === 'custom-slash';
       const promptItems = activeImages.length > 1
         ? activeImages.map((item) => ({
             paragraphIndex: resolveParaAnchor(item),
@@ -3433,9 +3495,7 @@ function bindEvents() {
                   customWrapper: reader.customPromptWrapper,
                 })
               : item.tag,
-            nl: item.nl || '',
             negative: item.negative || '',
-            characters: item.characters || [],
             size: item.size,
           }))
         : null;
@@ -3454,13 +3514,11 @@ function bindEvents() {
               customWrapper: reader.customPromptWrapper,
             })
           : primaryItem.tag,
-        nl: primaryItem.nl || '',
         negativePrompt: primaryItem.negative || '',
-        characters: primaryItem.characters || [],
         size: primaryItem.size,
         promptItems,
         characterIds,
-        stylePresetId: provider?.isBaiBaiV1 ? 'none' : stylePresetId,
+        stylePresetId: isSlashFallback ? 'none' : stylePresetId,
         providerId,
         channel,
         maxImages: promptItems ? promptItems.length : channel === 'chapter' ? Number(reader.promptMaxImagesChapter || 4) : 1,
@@ -3495,7 +3553,7 @@ function bindEvents() {
         return;
       }
 
-      setGenStep('generate', promptItems ? `正在调用柏宝绘生成 ${promptItems.length} 张配图…` : '正在调用柏宝绘出图…');
+      setGenStep('generate', promptItems ? `正在调用 st-chatu8 生成 ${promptItems.length} 张配图…` : '正在调用 st-chatu8 出图…');
       const res = await generateChapterIllustration(jobParams, {
         signal: abortCtrl.signal,
         onProgress: (text) => {
@@ -3518,11 +3576,87 @@ function bindEvents() {
     }
   });
 
-  // Lightbox
+  // Lightbox (with ‹ / › version switching, redraw & tag modify)
   el.querySelector('#stnr-lightbox').addEventListener('click', (e) => {
     if (e.target.id === 'stnr-lightbox') closeLightbox();
   });
   el.querySelector('#stnr-lightbox-close').addEventListener('click', closeLightbox);
+  const switchLightboxVer = async (delta) => {
+    const ill = state.lightboxItem;
+    if (!ill) return;
+    const updated = await switchIllustrationVersion(ill.chapterId, ill.id, { delta });
+    if (updated) {
+      syncLightboxView(updated);
+      await afterIllustrationChanged(ill.chapterId);
+    }
+  };
+  el.querySelector('#stnr-lightbox-prev-ver')?.addEventListener('click', () => switchLightboxVer(-1));
+  el.querySelector('#stnr-lightbox-next-ver')?.addEventListener('click', () => switchLightboxVer(1));
+  el.querySelector('#stnr-lightbox-side-prev')?.addEventListener('click', () => switchLightboxVer(-1));
+  el.querySelector('#stnr-lightbox-side-next')?.addEventListener('click', () => switchLightboxVer(1));
+  el.querySelector('#stnr-lightbox-redraw')?.addEventListener('click', async () => {
+    const ill = state.lightboxItem;
+    if (!ill) return;
+    const btn = el.querySelector('#stnr-lightbox-redraw');
+    const statusEl = el.querySelector('#stnr-lightbox-status');
+    btn.disabled = true;
+    if (statusEl) statusEl.textContent = '重绘中…';
+    try {
+      const updated = await redrawChapterIllustration(ill.chapterId, ill.id);
+      syncLightboxView(updated);
+      await afterIllustrationChanged(ill.chapterId);
+      if (statusEl) statusEl.textContent = '已生成新版本';
+      showToast('已重绘并保留历史版本');
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `重绘失败：${err?.message || String(err)}`;
+      showToast(`重绘失败：${err?.message || String(err)}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  el.querySelector('#stnr-lightbox-edit-tag')?.addEventListener('click', () => {
+    const modBox = el.querySelector('#stnr-lightbox-modify');
+    const modInp = el.querySelector('#stnr-lightbox-modify-input');
+    if (!modBox) return;
+    const willOpen = modBox.hidden;
+    modBox.hidden = !willOpen;
+    if (willOpen && modInp) modInp.focus();
+  });
+  el.querySelector('#stnr-lightbox-modify-cancel')?.addEventListener('click', () => {
+    const modBox = el.querySelector('#stnr-lightbox-modify');
+    if (modBox) modBox.hidden = true;
+  });
+  el.querySelector('#stnr-lightbox-modify-apply')?.addEventListener('click', async () => {
+    const ill = state.lightboxItem;
+    const modInp = el.querySelector('#stnr-lightbox-modify-input');
+    const applyBtn = el.querySelector('#stnr-lightbox-modify-apply');
+    const statusEl = el.querySelector('#stnr-lightbox-status');
+    if (!ill || !modInp) return;
+    const demand = modInp.value.trim();
+    if (!demand) {
+      showToast('请输入改词需求');
+      return;
+    }
+    applyBtn.disabled = true;
+    if (statusEl) statusEl.textContent = '正在调用 st-chatu8 改词…';
+    try {
+      const newTag = await modifyTagWithChatu8({ currentTag: ill.prompt, userDemand: demand });
+      if (!newTag) throw new Error('未能提取修改后的 tag');
+      if (statusEl) statusEl.textContent = '改词完成，正在重绘…';
+      const updated = await redrawChapterIllustration(ill.chapterId, ill.id, { overridePrompt: newTag });
+      syncLightboxView(updated);
+      await afterIllustrationChanged(ill.chapterId);
+      modInp.value = '';
+      el.querySelector('#stnr-lightbox-modify').hidden = true;
+      if (statusEl) statusEl.textContent = '已改词并重绘';
+      showToast('已改词并保存为新版本');
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `改词失败：${err?.message || String(err)}`;
+      showToast(`改词失败：${err?.message || String(err)}`);
+    } finally {
+      applyBtn.disabled = false;
+    }
+  });
   el.querySelector('#stnr-lightbox-jump').addEventListener('click', () => {
     const ill = state.lightboxItem;
     if (!ill) return;
@@ -3768,7 +3902,7 @@ function init() {
   const ctx = getSTContext();
   if (!ctx) return;
 
-  initBaiBaiListener();
+  initChatu8Listener();
   on('log:added', () => renderLogViewers());
   on('log:cleared', () => renderLogViewers());
   on('providers:changed', () => {

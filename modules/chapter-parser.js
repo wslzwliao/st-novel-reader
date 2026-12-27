@@ -528,22 +528,16 @@ function escapeMarkdownAlt(text) {
  * Format an inline illustration block wrapped in invisible HTML comments so it
  * renders natively in SillyTavern chat and can be stripped/removed deterministically.
  */
-export function formatInlineIllustrationBlock(record, imageUrl, format = 'markdown') {
+export function formatInlineIllustrationBlock(record, imageUrl, format = 'markdown', opts = {}) {
   const id = String(record?.id || '').replace(/[^\w-]/g, '');
   if (!id) return '';
 
-  if (format === 'bbi_image') {
+  if (format === 'chatu8_tag') {
+    const startTag = String(opts?.startTag || 'image###').trim() || 'image###';
+    const endTag = String(opts?.endTag || '###').trim() || '###';
     const rawPrompt = String(record?.prompt || '').trim();
-    let inner = rawPrompt;
-    try {
-      const parsed = JSON.parse(rawPrompt);
-      if (parsed && typeof parsed === 'object') {
-        inner = JSON.stringify(parsed);
-      }
-    } catch {
-      inner = JSON.stringify({ tag: rawPrompt });
-    }
-    return `<!-- stnr-ill:${id} -->\n<bbi_image>${inner}</bbi_image>\n<!-- /stnr-ill -->`;
+    if (!rawPrompt) return '';
+    return `<!-- stnr-ill:${id} -->\n${startTag}\n${rawPrompt}\n${endTag}\n<!-- /stnr-ill -->`;
   }
 
   const safeUrl = String(imageUrl || '').trim();
