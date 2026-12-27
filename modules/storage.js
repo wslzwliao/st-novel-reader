@@ -836,7 +836,12 @@ function applyOpsToCharMap(charMap, ops, lockedNames) {
  * Combines read-only STBaiBaiImage entries (global entries are locked) +
  * manual book entries + chapter deltas strictly from chapterIndex < targetChapterIndex.
  */
-export function computeBookCharSnapshotBeforeChapter(bookMeta, targetChapterIndex = Infinity, globalEntries = []) {
+export function computeBookCharSnapshotBeforeChapter(
+  bookMeta,
+  targetChapterIndex = Infinity,
+  globalEntries = [],
+  { currentChapterId = null, beforeSourceLine = null } = {},
+) {
   const lib = ensureCharLibrary(bookMeta);
   const charMap = new Map();
   const lockedNames = new Set();
@@ -864,24 +869,42 @@ export function computeBookCharSnapshotBeforeChapter(bookMeta, targetChapterInde
     charMap.set(entry.name, entry);
   }
 
-  // 3) Replay AI deltas strictly for chapters before targetChapterIndex (prevents spoilers)
-  const deltaList = Object.entries(lib.deltas || {})
-    .map(([chapterId, d]) => ({
-      chapterId,
-      chapterIndex: Number.isFinite(Number(d?.chapterIndex)) ? Number(d.chapterIndex) : 0,
-      ops: Array.isArray(d?.ops) ? d.ops : [],
-    }))
+  // 3) Replay AI deltas from strictly earlier chapters + earlier lines/new profiles in the same chapter
+  const rawDeltas = Object.entries(lib.deltas || {}).map(([chapterId, d]) => ({
+    chapterId,
+    chapterIndex: Number.isFinite(Number(d?.chapterIndex)) ? Number(d.chapterIndex) : 0,
+    ops: Array.isArray(d?.ops) ? d.ops : [],
+  }));
+
+  const priorChapters = rawDeltas
     .filter((d) => d.chapterIndex < targetChapterIndex)
     .sort((a, b) => a.chapterIndex - b.chapterIndex);
 
-  for (const d of deltaList) {
+  for (const d of priorChapters) {
     applyOpsToCharMap(charMap, d.ops, lockedNames);
+  }
+
+  let sameChapterApplied = 0;
+  if (currentChapterId && lib.deltas?.[currentChapterId]?.ops?.length) {
+    const sameOps = lib.deltas[currentChapterId].ops.filter((op) => {
+      if (op.field === 'new') return true;
+      if (typeof beforeSourceLine === 'number' && Number.isFinite(beforeSourceLine)) {
+        const line = Number.isFinite(Number(op.sourceLine)) ? Number(op.sourceLine) : Infinity;
+        return line < beforeSourceLine;
+      }
+      return false;
+    });
+    if (sameOps.length) {
+      applyOpsToCharMap(charMap, sameOps, lockedNames);
+      sameChapterApplied = sameOps.length;
+    }
   }
 
   return {
     entries: Array.from(charMap.values()),
     lockedNames,
-    deltaCount: deltaList.length,
+    deltaCount: priorChapters.length + (sameChapterApplied > 0 ? 1 : 0),
+    sameChapterApplied,
   };
 }
 

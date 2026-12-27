@@ -516,9 +516,14 @@ export function resolveActiveImageProvider(preferredId = null, ctx = getSTContex
   const all = collectProviders();
   if (pref && pref !== 'auto') {
     const picked = all.find((p) => p.id === pref);
-    if (!picked) return null;
-    if (typeof picked.isAvailable === 'function' && !picked.isAvailable(ctx)) return null;
-    return picked;
+    if (picked) {
+      if (typeof picked.isAvailable === 'function' && !picked.isAvailable(ctx)) return null;
+      return picked;
+    }
+    // Custom slash commands are explicit; if unconfigured, do not silently fall back
+    if (pref === 'custom:single' || pref === 'custom:chapter') return null;
+    // Stale legacy adapter ID from before exact API v1 refactor — fall back safely to 'auto'
+    logWarn('生图通道', `旧的通道 ID "${pref}" 已失效，自动切回 auto（柏宝绘 API v1）`);
   }
 
   // 'auto': prefer exact STBaiBaiImage API v1, then explicitly registered providers; never silently fall back to slash
@@ -785,13 +790,30 @@ export async function generateChapterIllustration(
     ctx,
   );
 
-  const imageList = provider.isBaiBaiV1
-    ? (rawResult?.dataUrl ? [rawResult.dataUrl] : [])
-    : extractImageUrlsFromAny(rawResult).slice(0, limit);
+  let imageList = [];
+  let imageSource = 'extract';
+  if (provider.isBaiBaiV1) {
+    if (rawResult?.dataUrl && typeof rawResult.dataUrl === 'string') {
+      imageList = [rawResult.dataUrl];
+      imageSource = 'dataUrl';
+    } else if (rawResult?.url && typeof rawResult.url === 'string') {
+      imageList = [rawResult.url];
+      imageSource = 'url';
+    } else if (rawResult?.path && typeof rawResult.path === 'string') {
+      imageList = [rawResult.path];
+      imageSource = 'path';
+    }
+  } else {
+    imageList = extractImageUrlsFromAny(rawResult).slice(0, limit);
+  }
 
   if (!imageList.length) {
-    throw new Error(`${provider.name} 未返回有效的图片数据。`);
+    const keys = rawResult && typeof rawResult === 'object' ? Object.keys(rawResult).join(', ') : typeof rawResult;
+    const msg = `${provider.name} 未返回有效的图片数据（返回字段：${keys || '空'}）。`;
+    logError('柏宝绘', msg);
+    throw new Error(msg);
   }
+  logDebug('柏宝绘', `已提取 ${imageList.length} 张图片（来源：${imageSource}）`);
 
   const batchId = extraOptions.__batchId || `batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const createdAt = new Date().toISOString();
@@ -847,6 +869,12 @@ export async function generateChapterIllustration(
   targetMeta.illustrations[chapterId].unshift(...records);
   targetMeta.updatedAt = createdAt;
   await saveCurrentChat(ctx);
+  const anchorDesc = typeof paragraphIndex === 'number' && paragraphIndex >= 0 ? `第 ${paragraphIndex + 1} 段下方` : '章首';
+  logInfo('插图', `已保存 ${records.length} 张配图到「${chapterTitle || chapterId}」${anchorDesc}（不改写原文）`, {
+    chapterId,
+    paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null,
+    source: imageSource,
+  });
 
   emit('illustration:added', { chapterId, illustration: records[0], records, batchId, channel: safeChannel });
   return {
@@ -951,6 +979,7 @@ async function drainBackgroundQueue() {
     } else if (job.dedupKey) {
       activeDedupKeys.delete(job.dedupKey);
     }
+    logError('后台队列', `任务失败：${job.label} · ${err?.message || String(err)}`, { code });
     emit('illustration:failed', { jobId: job.id, code, error: err?.message || String(err) });
     job.handlers.onError?.(err, job.id);
   } finally {

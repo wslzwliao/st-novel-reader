@@ -748,19 +748,30 @@ export function parseImagePlan(raw, segments = [], { minImages = 1, maxImages = 
     throw new Error(`模型只返回了 ${limitedImages.length} 张，少于最少张数 ${normalizedMin}`);
   }
 
-  const { valid: changes, dropped: droppedChanges } = parseChanges(parsed.changes, posMap);
-  if (requireNewNl && nlOn) {
-    const missingNl = changes.find((c) => c.field === 'new' && !c.nl?.trim());
-    if (missingNl) {
-      throw new Error(`NAI V5 建档必须附带 nl 外貌描述（角色：${missingNl.name}）`);
+  const { valid: rawValidChanges, dropped: droppedChanges } = parseChanges(parsed.changes, posMap);
+  const changes = [];
+  let extraDropped = 0;
+  for (const c of rawValidChanges) {
+    if (requireNewNl && nlOn && c.field === 'new' && !c.nl?.trim()) {
+      const fallbackTag = c.fields ? formatCharEntryTag({ fields: c.fields }) : '';
+      if (fallbackTag) {
+        c.nl = fallbackTag;
+        logWarn('解析', `角色「${c.name}」建档缺少 nl，已按 tag 字段自动补全（不丢弃本次出图计划）`);
+        changes.push(c);
+      } else {
+        logWarn('解析', `角色「${c.name}」建档缺少 nl 且无可用字段，已仅丢弃该条变更`);
+        extraDropped += 1;
+      }
+      continue;
     }
+    changes.push(c);
   }
 
   return {
     thinking,
     images: limitedImages,
     changes,
-    droppedChanges,
+    droppedChanges: droppedChanges + extraDropped,
     parsedAs: 'json',
   };
 }

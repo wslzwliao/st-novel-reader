@@ -1194,8 +1194,24 @@ function buildChapterArticleElement(data, readerSettings, isSlide) {
   if (readerSettings.showIllustrations !== false) {
     for (const ill of illustrations) {
       if (typeof ill.paragraphIndex === 'number' && ill.paragraphIndex >= 0) {
-        if (!byPara.has(ill.paragraphIndex)) byPara.set(ill.paragraphIndex, []);
-        byPara.get(ill.paragraphIndex).push(ill);
+        let anchor = ill.paragraphIndex;
+        // If anchor points to an empty or out-of-range line, walk back to the nearest non-empty line
+        if (anchor >= lines.length || !lines[anchor]?.length) {
+          let found = -1;
+          for (let k = Math.min(anchor, lines.length - 1); k >= 0; k--) {
+            if (lines[k]?.length) {
+              found = k;
+              break;
+            }
+          }
+          anchor = found;
+        }
+        if (anchor >= 0) {
+          if (!byPara.has(anchor)) byPara.set(anchor, []);
+          byPara.get(anchor).push(ill);
+        } else {
+          chapterLevel.push(ill);
+        }
       } else {
         chapterLevel.push(ill);
       }
@@ -1319,7 +1335,7 @@ async function refreshSingleChapterIllustrations(chapterId) {
   const isSlide = ensureExtensionSettings().reader.pageTurnMode === 'slide';
   if (isSlide) {
     if (chIdx === state.currentIndex) {
-      await renderSlideChapter(chIdx);
+      await renderSlideChapter(chIdx, { targetPageIndex: state.pageIndex });
     }
     return;
   }
@@ -1780,12 +1796,15 @@ async function runSilentAutoPrefetch({ chapterIndex, units, maxImages, dedupKey,
   if (!chapter || !units.length) return;
   const ctx = getSTContext();
   const reader = ensureExtensionSettings(ctx).reader;
-  const provider = resolveActiveImageProvider(null, ctx, maxImages > 1 ? 'chapter' : 'single');
+  const channel = maxImages > 1 ? 'chapter' : 'single';
+  const provider = resolveActiveImageProvider(null, ctx, channel);
   if (!provider) {
-    logDebug('自动预生成', `跳过（${reasonLabel}）：未检测到可用的生图接口`);
+    const pref = channel === 'chapter' ? reader.chapterImageAdapterId || 'same' : reader.activeImageAdapterId || 'auto';
+    const inv = getProviderInventory(ctx);
+    logDebug('自动预生成', `跳过（${reasonLabel}）：未检测到可用的生图接口 (通道=${channel}, 设置=${pref}, 柏宝绘=${inv.baiBaiDetected})`);
     return;
   }
-  const status = await getActiveProviderStatus(provider.id, ctx, maxImages > 1 ? 'chapter' : 'single');
+  const status = await getActiveProviderStatus(provider.id, ctx, channel);
   if (!status.configured) {
     logDebug('自动预生成', `跳过（${reasonLabel}）：${status.label}`);
     return;
@@ -1799,7 +1818,11 @@ async function runSilentAutoPrefetch({ chapterIndex, units, maxImages, dedupKey,
     async (onProgress) => {
       const bookMeta = ensureBookMetadata(ctx);
       const globalChars = provider.isBaiBaiV1 ? await getActiveProviderCharacters(provider.id, ctx) : [];
-      const snap = computeBookCharSnapshotBeforeChapter(bookMeta, chapterIndex, globalChars);
+      const firstLine = typeof units[0]?.paraIdx === 'number' ? units[0].paraIdx : null;
+      const snap = computeBookCharSnapshotBeforeChapter(bookMeta, chapterIndex, globalChars, {
+        currentChapterId: chapter.chapterId,
+        beforeSourceLine: firstLine,
+      });
       const contextUnits = getChapterUnits(chapterIndex).slice(0, 6);
       const contextText = chapterIndex > 0
         ? getChapterUnits(chapterIndex - 1).slice(-6).map((u) => u.text).join('\n')
@@ -3218,8 +3241,15 @@ function bindEvents() {
       setGenStep('memory', '正在读取柏宝绘角色库并回放当前章之前的角色记忆…');
       const bookMeta = ensureBookMetadata(ctx);
       const globalChars = status.isBaiBaiV1 ? await getActiveProviderCharacters(providerId, ctx, channel) : [];
-      const snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, globalChars);
-      logInfo('角色库', `已合并 ${snap.entries.length} 个角色（锁定 ${snap.lockedNames.size} 个 · 回放 ${snap.deltaCount} 章增量）`);
+      const firstParaIdx = typeof selectedUnits[0]?.paraIdx === 'number' ? selectedUnits[0].paraIdx : null;
+      const snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, globalChars, {
+        currentChapterId: ch.chapterId,
+        beforeSourceLine: firstParaIdx,
+      });
+      logInfo(
+        '角色库',
+        `已合并 ${snap.entries.length} 个角色（锁定 ${snap.lockedNames.size} 个 · 回放 ${snap.deltaCount} 章增量${snap.sameChapterApplied ? ` · 含本章 ${snap.sameChapterApplied} 条` : ''}）`,
+      );
 
       const selectedNames = getSelectedCharNames();
       const taskNote = selectedNames.length ? `【用户指定重点关注角色】${selectedNames.join('、')}` : '';
@@ -3403,10 +3433,12 @@ function bindEvents() {
                 updatePendingBadge();
                 await afterIllustrationChanged(ch.chapterId);
                 const cnt = res?.count || 1;
+                logInfo('插图', `后台配图已挂载到「${ch.title}」阅读视图（共 ${cnt} 张）`);
                 showToast(cnt > 1 ? `后台配图完成，共保存 ${cnt} 张` : '后台配图完成，已挂至对应段落');
               },
               onError: (err) => {
                 updatePendingBadge();
+                logError('插图', `后台配图失败：${err?.message || String(err)}`, { code: err?.code });
                 showToast(`后台配图失败：${err?.message || String(err)}`);
               },
             },
