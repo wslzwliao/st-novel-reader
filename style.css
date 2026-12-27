@@ -164,6 +164,7 @@
 #stnr-root .stnr-scroll-viewport {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
   -webkit-overflow-scrolling: touch;
   padding: 40px var(--stnr-h-pad) 88px;
 }
@@ -287,11 +288,12 @@
   display: flex;
   flex-direction: column;
   gap: 0;
+  overflow-anchor: none;
 }
 
 #stnr-root .stnr-scroll-chapter {
   width: 100%;
-  max-width: var(--stnr-width);
+  max-width: var(--stnr-content-width);
   margin: 0 auto;
   padding: 36px var(--stnr-h-pad) 48px;
 }

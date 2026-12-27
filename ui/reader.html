@@ -9,7 +9,7 @@
         </button>
         <div class="stnr-hub-title-wrap">
           <h1 class="stnr-hub-title">ST Novel Reader</h1>
-          <span class="stnr-hub-ver stnr-num" id="stnr-hub-version">v1.2.0</span>
+          <span class="stnr-hub-ver stnr-num" id="stnr-hub-version">v1.2.2</span>
         </div>
       </div>
 
@@ -46,15 +46,15 @@
 
     <!-- Unified Full Settings Pane -->
     <div class="stnr-hub-body stnr-hub-settings-wrap" id="stnr-hub-pane-settings" hidden>
-      <!-- Entry & Reading Mode -->
+      <!-- Project Entry Settings -->
       <section class="stnr-cfg-card">
-        <h3 class="stnr-cfg-title">入口与翻页</h3>
+        <h3 class="stnr-cfg-title">入口与界面</h3>
         <div class="stnr-field">
           <div class="stnr-field-label">点击酒馆入口按钮时</div>
           <div class="stnr-mode-grid">
             <button type="button" class="stnr-mode-card" data-entry-target="bookshelf">
               <strong>先打开书架</strong>
-              <span>方便选书与管理全部设置</span>
+              <span>方便选书与管理项目设置</span>
             </button>
             <button type="button" class="stnr-mode-card" data-entry-target="reader">
               <strong>直接进当前书</strong>
@@ -62,103 +62,13 @@
             </button>
           </div>
         </div>
-        <div class="stnr-field">
-          <div class="stnr-field-label">默认翻页模式</div>
-          <div class="stnr-mode-grid">
-            <button type="button" class="stnr-mode-card" data-mode="scroll">
-              <strong>上下滚动（无缝衔接）</strong>
-              <span>滚到章尾自动接上下一章</span>
-            </button>
-            <button type="button" class="stnr-mode-card" data-mode="slide">
-              <strong>左右滑动翻页</strong>
-              <span>平滑平移、无闪现分页</span>
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Appearance & Typography -->
-      <section class="stnr-cfg-card">
-        <h3 class="stnr-cfg-title">主题与排版</h3>
-        <div class="stnr-field">
-          <div class="stnr-field-label">背景主题（9 款）</div>
-          <div class="stnr-theme-grid" id="stnr-hub-theme-buttons">
-            <button type="button" class="stnr-theme-chip" data-theme="paper"><span class="stnr-swatch" style="background:#faf9f6"></span>纸白</button>
-            <button type="button" class="stnr-theme-chip" data-theme="parchment"><span class="stnr-swatch" style="background:#f3ecdc"></span>羊皮</button>
-            <button type="button" class="stnr-theme-chip" data-theme="linen"><span class="stnr-swatch" style="background:#f5ebe0"></span>亚麻</button>
-            <button type="button" class="stnr-theme-chip" data-theme="sage"><span class="stnr-swatch" style="background:#eaf0e8"></span>护眼</button>
-            <button type="button" class="stnr-theme-chip" data-theme="sky"><span class="stnr-swatch" style="background:#e7f0f7"></span>淡蓝</button>
-            <button type="button" class="stnr-theme-chip" data-theme="blush"><span class="stnr-swatch" style="background:#f6eaee"></span>浅粉</button>
-            <button type="button" class="stnr-theme-chip" data-theme="charcoal"><span class="stnr-swatch" style="background:#26282c"></span>石墨</button>
-            <button type="button" class="stnr-theme-chip" data-theme="night"><span class="stnr-swatch" style="background:#16181c"></span>夜间</button>
-            <button type="button" class="stnr-theme-chip" data-theme="oled"><span class="stnr-swatch" style="background:#000000"></span>纯黑</button>
-          </div>
-        </div>
-        <div class="stnr-field">
-          <div class="stnr-field-label">正文字体</div>
-          <div class="stnr-font-grid" id="stnr-hub-font-buttons">
-            <button type="button" class="stnr-font-chip" data-font="serif-cn">宋体</button>
-            <button type="button" class="stnr-font-chip" data-font="kai-cn">楷体</button>
-            <button type="button" class="stnr-font-chip" data-font="sans-cn">黑体</button>
-            <button type="button" class="stnr-font-chip" data-font="system">系统</button>
-          </div>
-        </div>
-        <div class="stnr-stepper-list">
-          <div class="stnr-stepper-row">
-            <span>字号</span>
-            <div class="stnr-stepper">
-              <button type="button" data-step-target="fontSize" data-step-delta="-1">−</button>
-              <span class="stnr-num" data-step-val="fontSize">18px</span>
-              <button type="button" data-step-target="fontSize" data-step-delta="1">＋</button>
-            </div>
-          </div>
-          <div class="stnr-stepper-row">
-            <span>行间距</span>
-            <div class="stnr-stepper">
-              <button type="button" data-step-target="lineHeight" data-step-delta="-0.1">−</button>
-              <span class="stnr-num" data-step-val="lineHeight">1.9</span>
-              <button type="button" data-step-target="lineHeight" data-step-delta="0.1">＋</button>
-            </div>
-          </div>
-          <div class="stnr-stepper-row">
-            <span>段落间距</span>
-            <div class="stnr-stepper">
-              <button type="button" data-step-target="paragraphSpacing" data-step-delta="-2">−</button>
-              <span class="stnr-num" data-step-val="paragraphSpacing">16px</span>
-              <button type="button" data-step-target="paragraphSpacing" data-step-delta="2">＋</button>
-            </div>
-          </div>
-          <div class="stnr-stepper-row">
-            <span>阅读宽度</span>
-            <div class="stnr-stepper">
-              <button type="button" data-step-target="contentWidth" data-step-delta="-40">−</button>
-              <span class="stnr-num" data-step-val="contentWidth">740px</span>
-              <button type="button" data-step-target="contentWidth" data-step-delta="40">＋</button>
-            </div>
-          </div>
-        </div>
         <div class="stnr-toggle-list">
           <label class="stnr-field-row">
-            <span>段首缩进两字符</span>
-            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="textIndent" />
-          </label>
-          <label class="stnr-field-row">
-            <span>正文内展示关联配图</span>
-            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="showIllustrations" />
-          </label>
-          <label class="stnr-field-row">
-            <span>默认折叠段下配图（防剧透/不跳屏）</span>
-            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="collapseImages" />
-          </label>
-          <label class="stnr-field-row">
-            <span>启用自定义背景/文字色</span>
-            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="useCustomColors" />
+            <span>在聊天页面显示悬浮阅读器入口</span>
+            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="showEntryButton" />
           </label>
         </div>
-        <div class="stnr-color-pair">
-          <label class="stnr-color-box"><span>背景</span><input type="color" data-setting-color="customBg" value="#f3ecdc" /></label>
-          <label class="stnr-color-box"><span>文字</span><input type="color" data-setting-color="customText" value="#2c2419" /></label>
-        </div>
+        <p class="stnr-cfg-hint">主题、字体、字号、翻页方式、自定义配色等阅读排版设置，请进入小说后轻点屏幕中间 →「阅读设置」调整。</p>
       </section>
 
       <!-- Generic Image Extension Selector & Defaults -->
@@ -206,10 +116,6 @@
         <h3 class="stnr-cfg-title">导入兼容与版本更新</h3>
         <div class="stnr-toggle-list">
           <label class="stnr-field-row">
-            <span>在聊天页面显示悬浮阅读器入口</span>
-            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="showEntryButton" />
-          </label>
-          <label class="stnr-field-row">
             <span>批量导入时不向聊天 DOM 实时渲染</span>
             <input type="checkbox" class="stnr-checkbox" data-setting-toggle="suppressChatDomDuringImport" />
           </label>
@@ -221,7 +127,7 @@
         <div class="stnr-updater-box">
           <div class="stnr-updater-head">
             <span>扩展更新</span>
-            <span class="stnr-num" data-version-label>v1.2.0</span>
+            <span class="stnr-num" data-version-label>v1.2.2</span>
           </div>
           <div class="stnr-updater-actions">
             <button type="button" class="stnr-btn" data-action="check-update">检查更新</button>
@@ -325,7 +231,7 @@
         </button>
         <button type="button" class="stnr-action-item" id="stnr-btn-drawer-settings">
           <svg class="stnr-svg-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-          <span>设置</span>
+          <span>阅读设置</span>
         </button>
         <button type="button" class="stnr-action-item" id="stnr-btn-drawer-gallery">
           <svg class="stnr-svg-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
@@ -436,6 +342,10 @@
 
         <div class="stnr-toggle-list">
           <label class="stnr-field-row">
+            <span>自动恢复上次阅读页码 / 位置</span>
+            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="autoRestoreProgress" />
+          </label>
+          <label class="stnr-field-row">
             <span>段首缩进两字符</span>
             <input type="checkbox" class="stnr-checkbox" data-setting-toggle="textIndent" />
           </label>
@@ -448,12 +358,17 @@
             <input type="checkbox" class="stnr-checkbox" data-setting-toggle="collapseImages" />
           </label>
           <label class="stnr-field-row">
-            <span>后台静默生图</span>
-            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="backgroundGenerate" />
+            <span>启用自定义背景 / 文字色</span>
+            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="useCustomColors" />
           </label>
         </div>
 
-        <button type="button" class="stnr-btn stnr-btn-block" id="stnr-btn-open-full-settings">打开完整设置（插件 / 画风 / 更新）</button>
+        <div class="stnr-color-pair">
+          <label class="stnr-color-box"><span>背景</span><input type="color" data-setting-color="customBg" value="#f3ecdc" /></label>
+          <label class="stnr-color-box"><span>文字</span><input type="color" data-setting-color="customText" value="#2c2419" /></label>
+        </div>
+
+        <button type="button" class="stnr-btn stnr-btn-block" id="stnr-btn-open-full-settings">书架项目设置（插件 / 画风 / 更新）</button>
       </div>
 
       <!-- Book Gallery Pane -->

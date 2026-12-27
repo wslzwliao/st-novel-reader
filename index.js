@@ -101,6 +101,7 @@ const state = {
   scrollWindowEnd: 0,
   scrollChapterMap: new Map(), // chapterIndex -> { chapter, lines, illustrations }
   scrollBusy: false,
+  lastScrollProgressSaveAt: 0,
 
   // Slide pagination state
   slideIllustrations: [],
@@ -740,8 +741,12 @@ function updateChapterHeaderLabels() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Seamless Continuous Scroll (Window: prev / current / next)                 */
+/* Seamless Continuous Scroll (Viewport-safe multi-chapter sliding window)    */
 /* -------------------------------------------------------------------------- */
+
+const SCROLL_KEEP_RADIUS = 3; // Never trim chapters within ±3 of active chapter
+const SCROLL_PRELOAD_PX = 700; // Preload next/prev chapter before reaching edge
+const SCROLL_TRIM_BUFFER_PX = 600; // Only trim chapters well outside the viewport
 
 async function renderScrollWindowAround(centerIdx, { scrollTop = 0, scrollRatio = null, paragraphIndex = null } = {}) {
   const stream = rootEl.querySelector('#stnr-scroll-stream');
@@ -749,7 +754,7 @@ async function renderScrollWindowAround(centerIdx, { scrollTop = 0, scrollRatio 
   const settings = ensureExtensionSettings().reader;
 
   const start = Math.max(0, centerIdx - 1);
-  const end = Math.min(state.chapters.length - 1, centerIdx + 1);
+  let end = Math.min(state.chapters.length - 1, centerIdx + 2);
   state.scrollWindowStart = start;
   state.scrollWindowEnd = end;
   state.scrollChapterMap.clear();
@@ -760,6 +765,22 @@ async function renderScrollWindowAround(centerIdx, { scrollTop = 0, scrollRatio 
     if (!data) continue;
     state.scrollChapterMap.set(i, data);
     stream.appendChild(buildChapterArticleElement(data, settings, false));
+  }
+
+  // If chapters are short, keep appending until content comfortably exceeds viewport height
+  let guard = 0;
+  while (
+    end < state.chapters.length - 1 &&
+    stream.scrollHeight < Math.max(vp.clientHeight, window.innerHeight) + SCROLL_PRELOAD_PX * 1.5 &&
+    guard < 6
+  ) {
+    end++;
+    const data = await fetchChapterData(end);
+    if (!data) break;
+    state.scrollChapterMap.set(end, data);
+    stream.appendChild(buildChapterArticleElement(data, settings, false));
+    state.scrollWindowEnd = end;
+    guard++;
   }
 
   state.scrollAdjustIgnore = true;
@@ -781,12 +802,12 @@ async function renderScrollWindowAround(centerIdx, { scrollTop = 0, scrollRatio 
     updateStatusDisplay();
     setTimeout(() => {
       state.scrollAdjustIgnore = false;
-    }, 60);
+    }, 80);
   });
 }
 
 async function handleSeamlessScroll() {
-  if (state.scrollAdjustIgnore || state.scrollBusy || !state.chapters.length) return;
+  if (state.scrollAdjustIgnore || !state.chapters.length) return;
   const vp = rootEl.querySelector('#stnr-scroll-viewport');
   const stream = rootEl.querySelector('#stnr-scroll-stream');
   if (!vp || !stream || vp.hidden) return;
@@ -812,80 +833,135 @@ async function handleSeamlessScroll() {
     activeIdx = Number(activeSection.dataset.chapterIndex);
   }
 
-  if (activeIdx !== state.currentIndex) {
+  const chapterChanged = activeIdx !== state.currentIndex;
+  if (chapterChanged) {
     state.currentIndex = activeIdx;
     updateChapterHeaderLabels();
     if (state.activeDrawer === 'toc') renderToc();
-    emit('chapter:changed', { chapter: state.chapters[activeIdx], index: activeIdx, bookMeta: ensureBookMetadata() });
+    emit('chapter:changed', { chapter: state.chapters[activeIdx], index: activeIdx, bookMeta: state.activeBookMeta || ensureBookMetadata() });
   }
 
-  // Save reading progress relative to the active chapter
-  const localTop = Math.max(0, vp.scrollTop - activeSection.offsetTop);
-  const localMax = Math.max(0, activeSection.offsetHeight - vp.clientHeight);
-  const localRatio = localMax > 0 ? Math.min(1, localTop / localMax) : 0;
-  saveCurrentProgressNow(false, {
-    chapterIndex: state.currentIndex,
-    chapterId: state.chapters[state.currentIndex]?.chapterId,
-    scrollTop: Math.round(localTop),
-    scrollRatio: localRatio,
-    pageRatio: localRatio,
-  });
+  // Throttle progress persistence while actively scrolling so UI never stutters
+  const now = Date.now();
+  if (chapterChanged || now - state.lastScrollProgressSaveAt >= 250) {
+    state.lastScrollProgressSaveAt = now;
+    const localTop = Math.max(0, vp.scrollTop - activeSection.offsetTop);
+    const localMax = Math.max(0, activeSection.offsetHeight - vp.clientHeight);
+    const localRatio = localMax > 0 ? Math.min(1, localTop / localMax) : 0;
+    saveCurrentProgressNow(false, {
+      chapterIndex: state.currentIndex,
+      chapterId: state.chapters[state.currentIndex]?.chapterId,
+      scrollTop: Math.round(localTop),
+      scrollRatio: localRatio,
+      pageRatio: localRatio,
+    });
+  }
   updateStatusDisplay();
 
-  // Maintain sliding window [currentIndex - 1, currentIndex + 1] without jumping scrollTop
+  if (state.scrollBusy) return;
+
   const settings = ensureExtensionSettings().reader;
-  const wantStart = Math.max(0, activeIdx - 1);
-  const wantEnd = Math.min(state.chapters.length - 1, activeIdx + 1);
+  const distToBottom = vp.scrollHeight - (vp.scrollTop + vp.clientHeight);
+  const distToTop = vp.scrollTop;
 
-  if (wantEnd > state.scrollWindowEnd || wantStart < state.scrollWindowStart) {
-    state.scrollBusy = true;
-    try {
-      while (state.scrollWindowEnd < wantEnd) {
-        const nextIdx = state.scrollWindowEnd + 1;
-        const data = await fetchChapterData(nextIdx);
-        if (!data) break;
-        state.scrollChapterMap.set(nextIdx, data);
-        stream.appendChild(buildChapterArticleElement(data, settings, false));
-        state.scrollWindowEnd = nextIdx;
-      }
+  const needAppend =
+    state.scrollWindowEnd < state.chapters.length - 1 &&
+    (distToBottom < SCROLL_PRELOAD_PX || activeIdx >= state.scrollWindowEnd - 1);
+  const needPrepend =
+    state.scrollWindowStart > 0 &&
+    (distToTop < SCROLL_PRELOAD_PX || activeIdx <= state.scrollWindowStart + 1);
 
-      while (state.scrollWindowStart > wantStart) {
-        const prevIdx = state.scrollWindowStart - 1;
-        const data = await fetchChapterData(prevIdx);
-        if (!data) break;
+  const farTopTrim = state.scrollWindowStart < activeIdx - SCROLL_KEEP_RADIUS;
+  const farBottomTrim = state.scrollWindowEnd > activeIdx + SCROLL_KEEP_RADIUS;
+
+  if (!needAppend && !needPrepend && !farTopTrim && !farBottomTrim) return;
+
+  state.scrollBusy = true;
+  try {
+    // Anchor strictly to the active chapter's offsetTop so scrollTop never drifts or locks
+    const getAnchorTop = () => {
+      const el = stream.querySelector(`[data-chapter-index="${activeIdx}"]`);
+      return el ? el.offsetTop : null;
+    };
+
+    // 1. Append upcoming chapters smoothly (even multiple short chapters in one pass)
+    let appended = 0;
+    while (
+      state.scrollWindowEnd < state.chapters.length - 1 &&
+      appended < 2 &&
+      (vp.scrollHeight - (vp.scrollTop + vp.clientHeight) < SCROLL_PRELOAD_PX ||
+        activeIdx >= state.scrollWindowEnd - 1)
+    ) {
+      const nextIdx = state.scrollWindowEnd + 1;
+      const data = await fetchChapterData(nextIdx);
+      if (!data) break;
+      state.scrollChapterMap.set(nextIdx, data);
+      stream.appendChild(buildChapterArticleElement(data, settings, false));
+      state.scrollWindowEnd = nextIdx;
+      appended++;
+    }
+
+    // 2. Prepend previous chapter with exact anchor offsetTop compensation
+    if (
+      state.scrollWindowStart > 0 &&
+      (vp.scrollTop < SCROLL_PRELOAD_PX || activeIdx <= state.scrollWindowStart + 1)
+    ) {
+      const prevIdx = state.scrollWindowStart - 1;
+      const data = await fetchChapterData(prevIdx);
+      if (data) {
+        const beforeTop = getAnchorTop();
         state.scrollChapterMap.set(prevIdx, data);
-        const prevHeight = stream.scrollHeight;
         stream.prepend(buildChapterArticleElement(data, settings, false));
-        const delta = stream.scrollHeight - prevHeight;
-        state.scrollAdjustIgnore = true;
-        vp.scrollTop += delta;
-        state.scrollAdjustIgnore = false;
+        const afterTop = getAnchorTop();
         state.scrollWindowStart = prevIdx;
-      }
-
-      // Trim far-off chapters beyond ±1 to keep mobile Termux/TauriTavern light
-      while (state.scrollWindowStart < wantStart) {
-        const first = stream.querySelector(`[data-chapter-index="${state.scrollWindowStart}"]`);
-        if (first) {
-          const h = first.offsetHeight;
+        if (beforeTop !== null && afterTop !== null && afterTop !== beforeTop) {
           state.scrollAdjustIgnore = true;
-          first.remove();
-          vp.scrollTop = Math.max(0, vp.scrollTop - h);
-          state.scrollAdjustIgnore = false;
+          vp.scrollTop += afterTop - beforeTop;
+          requestAnimationFrame(() => {
+            state.scrollAdjustIgnore = false;
+          });
         }
+      }
+    }
+
+    // 3. Only trim far-off chapters that are STRICTLY offscreen (never trim visible chapters!)
+    while (state.scrollWindowStart < activeIdx - SCROLL_KEEP_RADIUS) {
+      const first = stream.querySelector(`[data-chapter-index="${state.scrollWindowStart}"]`);
+      if (!first) {
         state.scrollChapterMap.delete(state.scrollWindowStart);
         state.scrollWindowStart++;
+        continue;
       }
+      const firstBottom = first.offsetTop + first.offsetHeight;
+      if (firstBottom > vp.scrollTop - SCROLL_TRIM_BUFFER_PX) break;
+      const beforeTop = getAnchorTop();
+      first.remove();
+      const afterTop = getAnchorTop();
+      if (beforeTop !== null && afterTop !== null && afterTop !== beforeTop) {
+        state.scrollAdjustIgnore = true;
+        vp.scrollTop = Math.max(0, vp.scrollTop + (afterTop - beforeTop));
+        requestAnimationFrame(() => {
+          state.scrollAdjustIgnore = false;
+        });
+      }
+      state.scrollChapterMap.delete(state.scrollWindowStart);
+      state.scrollWindowStart++;
+    }
 
-      while (state.scrollWindowEnd > wantEnd) {
-        const last = stream.querySelector(`[data-chapter-index="${state.scrollWindowEnd}"]`);
-        if (last) last.remove();
+    while (state.scrollWindowEnd > activeIdx + SCROLL_KEEP_RADIUS) {
+      const last = stream.querySelector(`[data-chapter-index="${state.scrollWindowEnd}"]`);
+      if (!last) {
         state.scrollChapterMap.delete(state.scrollWindowEnd);
         state.scrollWindowEnd--;
+        continue;
       }
-    } finally {
-      state.scrollBusy = false;
+      if (last.offsetTop < vp.scrollTop + vp.clientHeight + SCROLL_TRIM_BUFFER_PX) break;
+      last.remove();
+      state.scrollChapterMap.delete(state.scrollWindowEnd);
+      state.scrollWindowEnd--;
     }
+  } finally {
+    state.scrollBusy = false;
   }
 }
 
@@ -1408,7 +1484,7 @@ function openDrawer(name) {
 
   const titles = {
     toc: `章节目录（${state.chapters.length}）`,
-    settings: '快捷阅读设置',
+    settings: '阅读设置',
     gallery: `全书图库（${state.bookIllustrations.length}）`,
     bookmarks: '书签列表',
   };
@@ -2757,7 +2833,7 @@ function showToast(message) {
 /* -------------------------------------------------------------------------- */
 
 globalThis.STNovelReader = {
-  version: '1.2.1',
+  version: '1.2.2',
   openHub,
   open: openReader,
   close: closeAll,

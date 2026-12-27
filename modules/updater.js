@@ -9,10 +9,21 @@
 
 import { getSTContext } from './storage.js';
 
-export const EXTENSION_NAME = 'third-party/st-novel-reader';
+function detectExtensionFolderName() {
+  try {
+    const pathname = new URL('..', import.meta.url).pathname.replace(/\/+$/, '');
+    const seg = pathname.split('/').filter(Boolean).pop();
+    if (seg && /^[a-zA-Z0-9._-]+$/.test(seg)) return seg;
+  } catch {
+    // Fallback below
+  }
+  return 'st-novel-reader';
+}
+
+export const EXTENSION_NAME = detectExtensionFolderName();
 export const REMOTE_MANIFEST_URL =
   'https://raw.githubusercontent.com/wslzwliao/st-novel-reader/main/manifest.json';
-export const FALLBACK_VERSION = '1.2.1';
+export const FALLBACK_VERSION = '1.2.2';
 
 let cachedLocalVersion = null;
 
