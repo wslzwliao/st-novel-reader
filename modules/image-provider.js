@@ -1,22 +1,22 @@
 /**
- * st-novel-reader: Universal Dual-Channel Image Provider Engine & Queue
+ * st-novel-reader: Exact STBaiBaiImage API v1 Integration & Background Queue
  *
- * Three-layer vendor-agnostic discovery:
- *  1. JS API providers (`registerImageProvider`, `registerAdapter`, `globalThis.STImageProviders`,
- *     and silent runtime compatibility probes for existing global APIs exposing `.generate()`).
- *  2. Auto-discovered SillyTavern slash commands (`SlashCommandParser.commands`) related to image gen.
- *  3. Custom slash command templates (`custom:single` / `custom:chapter`) with full command list hints.
+ * Removed legacy fuzzy plugin probes / slash-command auto-guessing.
+ * Supported channels:
+ *  1. Official `globalThis.STBaiBaiImage` Public API v1 (`apiVersion === 1`):
+ *     - `getBackendStatus()` (uses exact `configured`, `backend`, `model`, `supportsCharacters`, `reason`)
+ *     - `getCharacters({ floor? })` (read-only; `scope === 'global'` treated as locked)
+ *     - `generate(request, { signal, onProgress })` (exact v1 shape, NO flattening, NO artist/quality append)
+ *     - `subscribe(listener)` + `window 'st-baibai-image:ready'` event
+ *     - Strict `error.code` handling: `aborted | not_configured | invalid_args | rate_limited | backend_error`
+ *  2. Explicitly registered adapters via `globalThis.STNovelReader.registerImageProvider()`.
+ *  3. Optional manual custom slash command templates (`custom:single` / `custom:chapter`, Advanced fallback only).
  *
- * Dual-channel routing:
- *  - `single` channel: double-click / native text bubble / current screen / context / single paragraph.
- *    Saves 1 image anchored under the selected paragraph and applies plugin style presets cleanly.
- *  - `chapter` channel: full-chapter generation (`全章`), supports multi-image return arrays / multiple
- *    URLs / multiple newly appended chat images and saves every returned image into the chapter gallery.
- *
- * Original chapter prose (`message.mes`) is NEVER modified.
+ * Original novel prose (`message.mes`) is NEVER modified.
  */
 
-import { emit, getRawAdapters, registerAdapter } from './integrations.js';
+import { emit, registerAdapter } from './integrations.js';
+import { logDebug, logError, logInfo, logWarn } from './logger.js';
 import {
   deleteMediaAsset,
   ensureBookMetadata,
@@ -27,17 +27,258 @@ import {
   saveMediaAsset,
 } from './storage.js';
 
+export const BAIBAI_PROVIDER_ID = 'baibai-v1';
+
+const BAIBAI_ERROR_LABELS = {
+  aborted: '已取消生图',
+  not_configured: '柏宝绘后端未配置完成',
+  invalid_args: '传给柏宝绘的参数不合法',
+  rate_limited: '柏宝绘触发限流，已暂停自动队列',
+  backend_error: '柏宝绘出图后端报错',
+};
+
+const BAIBAI_PHASE_LABELS = {
+  queued: '柏宝绘队列等待中',
+  generating: '柏宝绘正在出图',
+  'queued-remote': '远端生图服务排队中',
+  retrying: '触发限流重试中',
+  saving: '正在写入柏宝绘图库',
+};
+
 const registeredProviders = new Map();
 const backgroundQueue = [];
+const activeDedupKeys = new Set();
 let queueRunning = false;
+let queuePausedUntil = 0;
+let queueResumeTimer = null;
 
-const IMAGE_CMD_NAME_RE =
-  /^(sd|draw|image|img|imagine|genimg|gen_?img|t2i|txt2img|paint|illustrate|pic|photo|art|render)$/i;
-const IMAGE_CMD_HELP_RE =
-  /(生图|画图|出图|文生图|插画|绘图|generate\s+(an?\s+)?image|image\s+generation|stable\s*diffusion|comfyui|txt2img)/i;
+let baiBaiReadyBound = false;
+let baiBaiUnsubscribe = null;
+let baiBaiRevision = 0;
 
 /* -------------------------------------------------------------------------- */
-/* Multi-Image URL / DataURL Extractor                                        */
+/* STBaiBaiImage API v1 Lifecycle & Event Subscription                        */
+/* -------------------------------------------------------------------------- */
+
+export function getBaiBaiApi() {
+  const api = globalThis.STBaiBaiImage;
+  if (!api || typeof api !== 'object') return null;
+  if (api.apiVersion !== 1) return null;
+  if (typeof api.generate !== 'function') return null;
+  return api;
+}
+
+function attachBaiBaiSubscription() {
+  const api = getBaiBaiApi();
+  if (!api) return;
+  if (typeof api.subscribe === 'function' && !baiBaiUnsubscribe) {
+    try {
+      baiBaiUnsubscribe = api.subscribe((notice) => {
+        if (typeof notice?.revision === 'number') baiBaiRevision = notice.revision;
+        logDebug('柏宝绘', `收到状态通知: ${notice?.type || 'changed'} (rev=${notice?.revision ?? '?'})`);
+        emit('providers:changed', {
+          id: BAIBAI_PROVIDER_ID,
+          notice: notice || { type: 'changed' },
+        });
+      });
+    } catch (err) {
+      logWarn('柏宝绘', `订阅事件失败: ${err?.message || String(err)}`);
+    }
+  }
+}
+
+export function initBaiBaiListener() {
+  if (typeof window === 'undefined' || baiBaiReadyBound) return;
+  baiBaiReadyBound = true;
+
+  if (getBaiBaiApi()) {
+    attachBaiBaiSubscription();
+    logInfo('柏宝绘', `检测到 STBaiBaiImage API v1 (插件版本 ${getBaiBaiApi().pluginVersion || 'unknown'})`);
+  }
+
+  window.addEventListener('st-baibai-image:ready', () => {
+    const api = getBaiBaiApi();
+    if (!api) return;
+    attachBaiBaiSubscription();
+    logInfo('柏宝绘', `柏宝绘已就绪 (API v${api.apiVersion} · 插件 v${api.pluginVersion || 'unknown'})`);
+    emit('providers:changed', { id: BAIBAI_PROVIDER_ID, notice: { type: 'ready' } });
+  });
+}
+
+export function getBaiBaiRevision() {
+  return baiBaiRevision;
+}
+
+function formatBaiBaiProgress(p) {
+  if (!p || typeof p !== 'object') return typeof p === 'string' ? p : '处理中…';
+  const base = BAIBAI_PHASE_LABELS[p.phase] || p.phase || '处理中…';
+  if (p.phase === 'queued' && typeof p.ahead === 'number' && p.ahead > 0) {
+    return `${base}（前方 ${p.ahead} 张）`;
+  }
+  if (p.phase === 'retrying' && p.attempt && p.max) {
+    return `${base}（${p.attempt}/${p.max}）`;
+  }
+  return base;
+}
+
+function wrapBaiBaiError(err) {
+  const code = typeof err?.code === 'string' ? err.code : 'backend_error';
+  const hint = BAIBAI_ERROR_LABELS[code] || '柏宝绘调用失败';
+  const rawMsg = err?.message ? String(err.message) : '';
+  const wrapped = new Error(rawMsg ? `${hint}：${rawMsg}` : hint);
+  wrapped.code = code;
+  wrapped.cause = err;
+  return wrapped;
+}
+
+function createBaiBaiAdapter() {
+  return {
+    id: BAIBAI_PROVIDER_ID,
+    name: '柏宝绘（STBaiBaiImage API v1）',
+    kind: 'baibai-v1',
+    version: 'api-v1',
+    isBaiBaiV1: true,
+    isAvailable: () => Boolean(getBaiBaiApi()),
+    async getStatus() {
+      const api = getBaiBaiApi();
+      if (!api) {
+        return {
+          available: false,
+          ready: false,
+          configured: false,
+          backend: null,
+          model: '',
+          supportsCharacters: false,
+          label: '未检测到柏宝绘 API v1（globalThis.STBaiBaiImage）',
+        };
+      }
+      attachBaiBaiSubscription();
+      if (typeof api.getBackendStatus !== 'function') {
+        return {
+          available: true,
+          ready: true,
+          configured: true,
+          backend: 'unknown',
+          model: '',
+          supportsCharacters: false,
+          label: `柏宝绘 API v1 已连接（v${api.pluginVersion || '?'}）`,
+        };
+      }
+      try {
+        const s = await api.getBackendStatus();
+        const configured = Boolean(s?.configured);
+        const backend = s?.backend || 'unknown';
+        const model = s?.model || '';
+        const supportsCharacters = Boolean(s?.supportsCharacters);
+        const reason = String(s?.reason || '').trim();
+        const backendText = backend === 'nai' ? 'NovelAI' : backend === 'comfyui' ? 'ComfyUI' : backend;
+        const charText = supportsCharacters ? '支持多角色' : '不支持多角色';
+        const label = configured
+          ? `已连接 · ${backendText}${model ? ` (${model})` : ''} · ${charText}`
+          : `未配置 · ${backendText}${reason ? `：${reason}` : '（请先在柏宝绘内完成配置）'}`;
+        return {
+          available: true,
+          ready: configured,
+          configured,
+          backend,
+          model,
+          supportsCharacters,
+          reason,
+          pluginVersion: api.pluginVersion || '',
+          label,
+        };
+      } catch (err) {
+        return {
+          available: true,
+          ready: false,
+          configured: false,
+          backend: null,
+          model: '',
+          supportsCharacters: false,
+          label: `读取柏宝绘状态失败：${err?.message || String(err)}`,
+        };
+      }
+    },
+    async getCharacters(opts = {}) {
+      const api = getBaiBaiApi();
+      if (!api || typeof api.getCharacters !== 'function') return [];
+      try {
+        const res = await api.getCharacters(opts?.floor !== undefined ? { floor: opts.floor } : undefined);
+        if (typeof res?.revision === 'number') baiBaiRevision = res.revision;
+        return Array.isArray(res?.characters) ? res.characters : [];
+      } catch (err) {
+        logWarn('角色库', `读取柏宝绘角色库失败: ${err?.message || String(err)}`);
+        return [];
+      }
+    },
+    async generate(request, options = {}) {
+      const api = getBaiBaiApi();
+      if (!api) {
+        const e = new Error('未检测到柏宝绘 API v1。');
+        e.code = 'not_configured';
+        throw e;
+      }
+
+      // Build exact API v1 payload (NEVER append style presets/artist tags; NEVER flatten characters)
+      const payload = {
+        prompt: String(request.prompt || '').trim(),
+      };
+      if (request.nl && String(request.nl).trim()) payload.nl = String(request.nl).trim();
+      if (request.negative && String(request.negative).trim()) payload.negative = String(request.negative).trim();
+      if (Array.isArray(request.characters) && request.characters.length > 0) {
+        payload.characters = request.characters
+          .filter((c) => c && c.name && c.tag)
+          .map((c) => ({
+            name: String(c.name).trim(),
+            tag: String(c.tag).trim(),
+            ...(c.nl && String(c.nl).trim() ? { nl: String(c.nl).trim() } : {}),
+          }));
+      }
+      if (request.size === 'portrait' || request.size === 'landscape') payload.size = request.size;
+      if (typeof request.seed === 'number' && Number.isFinite(request.seed)) payload.seed = request.seed;
+      payload.save = request.save !== false;
+      if (request.character && String(request.character).trim()) {
+        payload.character = String(request.character).trim();
+      }
+
+      logInfo('柏宝绘', `调用 generate()`, {
+        size: payload.size || 'auto',
+        chars: payload.characters?.length || 0,
+        hasNl: Boolean(payload.nl),
+        save: payload.save,
+        character: payload.character || '',
+      });
+
+      const apiOpts = {};
+      if (options.signal) apiOpts.signal = options.signal;
+      if (typeof options.onProgress === 'function') {
+        apiOpts.onProgress = (p) => {
+          const text = formatBaiBaiProgress(p);
+          logDebug('柏宝绘', `进度: ${text}`, p);
+          options.onProgress(text, p);
+        };
+      }
+
+      try {
+        const res = await api.generate(payload, apiOpts);
+        logInfo('柏宝绘', `出图完成`, {
+          backend: res?.backend,
+          seed: res?.seed,
+          charactersApplied: res?.charactersApplied,
+          savedPath: res?.path || null,
+        });
+        return res;
+      } catch (err) {
+        const wrapped = wrapBaiBaiError(err);
+        logError('柏宝绘', wrapped.message, { code: wrapped.code });
+        throw wrapped;
+      }
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Optional Custom Slash Command Fallback (Advanced Only)                     */
 /* -------------------------------------------------------------------------- */
 
 function isLikelyImageUrl(str) {
@@ -50,14 +291,9 @@ function isLikelyImageUrl(str) {
   return false;
 }
 
-/**
- * Extract ALL unique valid image URLs / data URLs from any JS result, string pipe,
- * markdown image, HTML <img> tag, or JSON array payload.
- */
 export function extractImageUrlsFromAny(input) {
   const found = [];
   const seen = new Set();
-
   const push = (candidate) => {
     const clean = String(candidate || '').trim();
     if (!clean || seen.has(clean)) return;
@@ -68,36 +304,27 @@ export function extractImageUrlsFromAny(input) {
   const scanString = (text) => {
     const str = String(text || '').trim();
     if (!str) return;
-
     if (isLikelyImageUrl(str)) {
       push(str);
       return;
     }
-
-    // Try JSON array / object string
     if (str.startsWith('[') || str.startsWith('{')) {
       try {
-        const parsed = JSON.parse(str);
-        walk(parsed);
+        walk(JSON.parse(str));
         if (found.length) return;
       } catch {
-        // Fall through to regex extraction
+        // Fall through
       }
     }
-
-    // HTML <img src="...">
     for (const m of str.matchAll(/<img[^>]+src=["']([^"']+)["']/gi)) {
       if (isLikelyImageUrl(m[1]) || /^https?:\/\//i.test(m[1])) push(m[1]);
     }
-    // Markdown ![alt](url)
     for (const m of str.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)) {
       if (isLikelyImageUrl(m[1]) || /^https?:\/\//i.test(m[1])) push(m[1]);
     }
-    // Embedded data:image URIs
     for (const m of str.matchAll(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g)) {
       push(m[0]);
     }
-    // Standalone image URLs or ST relative image paths
     for (const m of str.matchAll(/(https?:\/\/[^\s"'<>)]+\.(?:png|jpe?g|webp|gif|avif)(?:\?[^\s"'<>)]*)?|\/(?:user\/images|img|images|thumbnail)\/[^\s"'<>)]+)/gi)) {
       push(m[1]);
     }
@@ -114,17 +341,13 @@ export function extractImageUrlsFromAny(input) {
       return;
     }
     if (typeof val === 'object') {
-      const arrayKeys = ['images', 'urls', 'dataUrls', 'results', 'outputs', 'media'];
-      for (const k of arrayKeys) {
+      for (const k of ['images', 'urls', 'dataUrls', 'results', 'outputs', 'media']) {
         if (Array.isArray(val[k])) walk(val[k], depth + 1);
       }
-      const singleKeys = ['dataUrl', 'image', 'url', 'src', 'img', 'pipe'];
-      for (const k of singleKeys) {
+      for (const k of ['dataUrl', 'image', 'url', 'src', 'img', 'pipe']) {
         if (val[k]) walk(val[k], depth + 1);
       }
-      if (val.result && typeof val.result === 'object') {
-        walk(val.result, depth + 1);
-      }
+      if (val.result && typeof val.result === 'object') walk(val.result, depth + 1);
     }
   };
 
@@ -132,11 +355,7 @@ export function extractImageUrlsFromAny(input) {
   return found;
 }
 
-/* -------------------------------------------------------------------------- */
-/* SillyTavern Slash Command Discovery & Execution                            */
-/* -------------------------------------------------------------------------- */
-
-function getSlashCommandRegistry(ctx = getSTContext()) {
+export function listAllSlashCommands(ctx = getSTContext()) {
   const parser = ctx?.SlashCommandParser || globalThis.SlashCommandParser;
   const raw = parser?.commands;
   if (!raw) return [];
@@ -152,58 +371,28 @@ function getSlashCommandRegistry(ctx = getSTContext()) {
   }
   return entries
     .filter((e) => e.name.trim().length > 0)
-    .sort((a, b) => a.name.localeCompare(b.name));
-}
-
-/**
- * Return ALL registered SillyTavern slash commands (used for custom command autocomplete).
- */
-export function listAllSlashCommands(ctx = getSTContext()) {
-  return getSlashCommandRegistry(ctx).map((c) => ({
-    name: c.name,
-    help: c.help.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 80),
-  }));
-}
-
-function extractChatImages(ctx) {
-  const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
-  const urls = new Set();
-  for (const msg of chat) {
-    if (!msg) continue;
-    if (msg.extra?.image) urls.add(String(msg.extra.image));
-    if (Array.isArray(msg.extra?.image_swipes)) {
-      for (const s of msg.extra.image_swipes) if (s) urls.add(String(s));
-    }
-    if (Array.isArray(msg.extra?.media)) {
-      for (const m of msg.extra.media) {
-        if (typeof m === 'string') urls.add(m);
-        else if (m?.url) urls.add(String(m.url));
-      }
-    }
-    if (typeof msg.mes === 'string' && (msg.mes.includes('<img') || msg.mes.includes('!['))) {
-      for (const u of extractImageUrlsFromAny(msg.mes)) urls.add(u);
-    }
-  }
-  return urls;
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((c) => ({
+      name: c.name,
+      help: c.help.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 80),
+    }));
 }
 
 function buildSlashCommandText(template, prompt) {
   const tpl = String(template || '').trim();
   if (!tpl) {
-    throw new Error('请先在「书架 → 设置」中填写自定义斜杠命令模板（例如：/sd {{prompt}}）。');
+    throw new Error('请先在「设置 → 高级」填写自定义斜杠命令模板（例如：/sd {{prompt}}）。');
   }
   const normalized = tpl.startsWith('/') ? tpl : `/${tpl}`;
   const cleanPrompt = String(prompt || '').replace(/\r?\n/g, ' ').trim();
-  if (normalized.includes('{{prompt}}')) {
-    return normalized.replaceAll('{{prompt}}', cleanPrompt);
-  }
+  if (normalized.includes('{{prompt}}')) return normalized.replaceAll('{{prompt}}', cleanPrompt);
   return `${normalized} ${cleanPrompt}`.trim();
 }
 
-async function runSlashCommandProvider(commandTemplate, prompt, ctx = getSTContext()) {
+async function runCustomSlashCommand(template, prompt, ctx = getSTContext()) {
   if (!ctx) throw new Error('当前不在 SillyTavern 环境中，无法执行斜杠命令。');
-  const cmdText = buildSlashCommandText(commandTemplate, prompt);
-  const beforeImgs = extractChatImages(ctx);
+  const cmdText = buildSlashCommandText(template, prompt);
+  logInfo('斜杠兜底', `执行自定义命令: ${cmdText.split(/\s+/)[0]}`);
 
   let execResult = null;
   if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
@@ -217,268 +406,65 @@ async function runSlashCommandProvider(commandTemplate, prompt, ctx = getSTConte
   } else {
     throw new Error('当前 SillyTavern 版本未提供 executeSlashCommands 接口。');
   }
-
   if (execResult?.isError) {
     throw new Error(execResult.errorMessage || `命令执行失败：${cmdText}`);
   }
-
-  // 1) Try direct pipe/return value first
-  const direct = extractImageUrlsFromAny(execResult?.pipe ?? execResult);
-  if (direct.length > 0) {
-    return { images: direct, backend: 'slash', command: cmdText };
+  const urls = extractImageUrlsFromAny(execResult?.pipe ?? execResult);
+  if (!urls.length) {
+    throw new Error(`命令 ${cmdText.split(/\s+/)[0]} 已执行，但未返回有效图片地址。`);
   }
-
-  // 2) Fallback: check newly appended images in SillyTavern chat (some extensions post to chat)
-  await new Promise((r) => setTimeout(r, 150));
-  const afterImgs = extractChatImages(ctx);
-  const freshImgs = [];
-  for (const url of afterImgs) {
-    if (!beforeImgs.has(url)) freshImgs.push(url);
-  }
-  if (freshImgs.length > 0) {
-    return { images: freshImgs, backend: 'slash-chat', command: cmdText };
-  }
-
-  throw new Error(`命令 ${cmdText.split(/\s+/)[0]} 已执行，但未检测到返回的图片。请确认该命令会输出图片地址或在聊天中插入图片。`);
+  return { images: urls, backend: 'custom-slash' };
 }
 
-function wrapSlashCommandProvider(cmdName, help = '') {
-  const cleanHelp = help.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
-  return {
-    id: `slash:${cmdName}`,
-    name: `命令 /${cmdName}`,
-    kind: 'slash',
-    version: 'slash',
-    help: cleanHelp,
-    capabilities: ['illustration', 'multi'],
-    isAvailable: (ctx = getSTContext()) => {
-      if (!ctx) return false;
-      return typeof ctx.executeSlashCommandsWithOptions === 'function' || typeof ctx.executeSlashCommands === 'function';
-    },
-    async getStatus() {
-      return {
-        available: true,
-        ready: true,
-        backend: 'slash',
-        label: cleanHelp ? `斜杠命令 /${cmdName} · ${cleanHelp}` : `斜杠命令 /${cmdName}`,
-      };
-    },
-    async getCharacters() {
-      return [];
-    },
-    async generate(options, _callbacks, ctx = getSTContext()) {
-      return runSlashCommandProvider(`/${cmdName} {{prompt}}`, options.prompt, ctx);
-    },
-  };
-}
-
-function wrapCustomSlashProvider(channel, ctx = getSTContext()) {
+function createCustomSlashAdapter(channel) {
   const isChapter = channel === 'chapter';
   const id = isChapter ? 'custom:chapter' : 'custom:single';
-  const label = isChapter ? '自定义整章/多图命令' : '自定义单图命令';
   return {
     id,
-    name: label,
+    name: isChapter ? '自定义整章斜杠命令（兜底）' : '自定义单图斜杠命令（兜底）',
     kind: 'custom-slash',
     version: 'custom',
-    capabilities: ['illustration', ...(isChapter ? ['multi'] : [])],
-    isAvailable: (c = ctx) => {
-      const s = ensureExtensionSettings(c).reader;
+    isBaiBaiV1: false,
+    isAvailable: (ctx = getSTContext()) => {
+      const s = ensureExtensionSettings(ctx).reader;
       const tpl = isChapter ? s.customChapterCommand : s.customSingleCommand;
       return Boolean(String(tpl || '').trim());
     },
-    async getStatus(c = ctx) {
-      const s = ensureExtensionSettings(c).reader;
+    async getStatus(ctx = getSTContext()) {
+      const s = ensureExtensionSettings(ctx).reader;
       const tpl = String((isChapter ? s.customChapterCommand : s.customSingleCommand) || '').trim();
-      if (!tpl) {
-        return { available: false, ready: false, backend: 'custom-slash', label: '未填写自定义斜杠命令模板' };
-      }
-      return { available: true, ready: true, backend: 'custom-slash', label: `自定义命令：${tpl}` };
+      return tpl
+        ? { available: true, ready: true, configured: true, backend: 'custom-slash', supportsCharacters: false, label: `自定义命令兜底：${tpl}` }
+        : { available: false, ready: false, configured: false, backend: 'custom-slash', supportsCharacters: false, label: '未填写自定义斜杠命令模板' };
     },
     async getCharacters() {
       return [];
     },
-    async generate(options, _callbacks, c = ctx) {
-      const s = ensureExtensionSettings(c).reader;
+    async generate(request, _options = {}, ctx = getSTContext()) {
+      const s = ensureExtensionSettings(ctx).reader;
       const tpl = isChapter ? s.customChapterCommand : s.customSingleCommand;
-      return runSlashCommandProvider(tpl, options.prompt, c);
+      return runCustomSlashCommand(tpl, request.prompt, ctx);
     },
   };
 }
 
 /* -------------------------------------------------------------------------- */
-/* Layer 1: JS API Provider Wrapper & Discovery                               */
+/* Clean Provider Registry (NO fuzzy global guessing)                         */
 /* -------------------------------------------------------------------------- */
 
-function detectPromptGenMethod(api) {
-  if (!api || typeof api !== 'object') return null;
-  for (const key of ['generatePrompt', 'generateFromProse', 'processProse', 'buildPrompts']) {
-    if (typeof api[key] === 'function') return api[key].bind(api);
+function collectProviders() {
+  const list = [];
+  if (getBaiBaiApi()) {
+    list.push(createBaiBaiAdapter());
   }
-  return null;
-}
-
-export function hasNativePromptGenerator(provider) {
-  return Boolean(
-    provider &&
-      (typeof provider.generatePrompt === 'function' ||
-        typeof provider.generateFromProse === 'function' ||
-        typeof provider.processProse === 'function' ||
-        typeof provider.buildPrompts === 'function'),
-  );
-}
-
-function wrapGlobalApi(id, displayName, api) {
-  const promptGenFn = detectPromptGenMethod(api);
-  const genFn =
-    typeof api?.generate === 'function'
-      ? api.generate.bind(api)
-      : typeof api?.generateImage === 'function'
-        ? api.generateImage.bind(api)
-        : typeof api?.renderFromText === 'function'
-          ? api.renderFromText.bind(api)
-          : typeof api?.renderMessage === 'function'
-            ? api.renderMessage.bind(api)
-            : null;
-
-  const caps = ['illustration', 'multi'];
-  if (typeof api?.getCharacters === 'function') caps.push('characters');
-  if (promptGenFn) caps.push('prompt-gen');
-
-  return {
-    id,
-    name: api.displayName || api.name || displayName,
-    kind: 'js-api',
-    version: api.version || 'api-v1',
-    capabilities: caps,
-    supportsPromptGen: Boolean(promptGenFn),
-    isAvailable: () => Boolean(genFn),
-    generatePrompt: promptGenFn || undefined,
-    async getStatus() {
-      if (typeof api.getBackendStatus !== 'function') {
-        return {
-          available: Boolean(genFn),
-          ready: Boolean(genFn),
-          label: promptGenFn ? '已就绪 · 支持插件生成提示词' : '已就绪 · 先生成提示词再调用',
-        };
-      }
-      try {
-        const status = await api.getBackendStatus();
-        if (typeof status === 'string') {
-          return { available: Boolean(genFn), ready: true, label: status, raw: status };
-        }
-        const ready =
-          status?.ready ??
-          status?.connected ??
-          status?.online ??
-          status?.ok ??
-          true;
-        const baseLabel = status?.message || status?.label || (ready ? '后端已就绪' : '后端未连接');
-        return {
-          available: Boolean(genFn),
-          ready: Boolean(ready),
-          backend: status?.backend || status?.provider || status?.type || 'unknown',
-          label: promptGenFn ? `${baseLabel} · 支持原生提示词` : baseLabel,
-          raw: status,
-        };
-      } catch (err) {
-        return {
-          available: Boolean(genFn),
-          ready: false,
-          label: `状态读取失败：${err?.message || String(err)}`,
-        };
-      }
-    },
-    async getCharacters() {
-      if (typeof api.getCharacters !== 'function') return [];
-      try {
-        const result = await api.getCharacters();
-        if (Array.isArray(result)) return result;
-        if (Array.isArray(result?.characters)) return result.characters;
-        return [];
-      } catch {
-        return [];
-      }
-    },
-    async generate(options, callbacks) {
-      if (!genFn) {
-        throw new Error(`${displayName} 未提供可用的生图方法。`);
-      }
-      return genFn(options, callbacks);
-    },
-  };
-}
-
-function discoverExternalProviders(ctx = getSTContext()) {
-  const discovered = [];
-
-  // Layer 1a) Explicitly registered via registerImageProvider()
   for (const p of registeredProviders.values()) {
-    discovered.push({ kind: 'js-api', ...p });
+    list.push({ kind: 'js-api', isBaiBaiV1: false, ...p });
   }
-
-  // Layer 1b) Explicitly registered via integrations.registerAdapter() with generate() or prompt-gen
-  for (const raw of getRawAdapters()) {
-    if (discovered.some((p) => p.id === raw.id)) continue;
-    if (typeof raw.generate === 'function' || detectPromptGenMethod(raw)) {
-      const normalized =
-        typeof raw.getStatus === 'function' && typeof raw.getCharacters === 'function'
-          ? { kind: 'js-api', supportsPromptGen: Boolean(detectPromptGenMethod(raw)), ...raw }
-          : wrapGlobalApi(raw.id, raw.name || raw.id, raw);
-      discovered.push(normalized);
-    }
-  }
-
-  // Layer 1c) Generic global array contract
-  const genericList = Array.isArray(globalThis.STImageProviders)
-    ? globalThis.STImageProviders
-    : [];
-  for (let i = 0; i < genericList.length; i++) {
-    const api = genericList[i];
-    if (api && (typeof api.generate === 'function' || typeof api.generateImage === 'function' || detectPromptGenMethod(api))) {
-      const id = api.id || `global-provider-${i + 1}`;
-      if (!discovered.some((p) => p.id === id)) {
-        discovered.push(wrapGlobalApi(id, api.name || `外部生图插件 #${i + 1}`, api));
-      }
-    }
-  }
-
-  // Layer 1d) Silent compatibility probe for existing community global image APIs
-  const compatCandidates = [
-    ['community-image-api-1', 'STBaiBaiImage', '兼容生图扩展（BaiBai）'],
-    ['community-image-api-2', 'STImageGen', '通用生图扩展'],
-    ['community-image-api-3', 'STImageAPI', '外部生图接口'],
-  ];
-  for (const [id, key, fallbackLabel] of compatCandidates) {
-    const api = globalThis[key];
-    if (api && typeof api === 'object' && (typeof api.generate === 'function' || typeof api.generateImage === 'function' || typeof api.renderMessage === 'function' || detectPromptGenMethod(api))) {
-      if (!discovered.some((p) => p.id === id)) {
-        discovered.push(wrapGlobalApi(id, fallbackLabel, api));
-      }
-    }
-  }
-
-  // Layer 2) Auto-discovered image-related SillyTavern slash commands
-  const slashEntries = getSlashCommandRegistry(ctx);
-  for (const entry of slashEntries) {
-    if (IMAGE_CMD_NAME_RE.test(entry.name) || IMAGE_CMD_HELP_RE.test(entry.help)) {
-      const id = `slash:${entry.name}`;
-      if (!discovered.some((p) => p.id === id)) {
-        discovered.push(wrapSlashCommandProvider(entry.name, entry.help));
-      }
-    }
-  }
-
-  // Layer 3) Always include custom slash command channels
-  discovered.push(wrapCustomSlashProvider('single', ctx));
-  discovered.push(wrapCustomSlashProvider('chapter', ctx));
-
-  return discovered;
+  list.push(createCustomSlashAdapter('single'));
+  list.push(createCustomSlashAdapter('chapter'));
+  return list;
 }
 
-/**
- * Register a custom JS image generation provider.
- */
 export function registerImageProvider(provider) {
   if (!provider || typeof provider !== 'object') {
     throw new Error('注册生图插件失败：必须传入对象。');
@@ -487,162 +473,118 @@ export function registerImageProvider(provider) {
   if (!id || typeof provider.generate !== 'function') {
     throw new Error('注册生图插件失败：需要包含 id 和 generate() 方法。');
   }
-  const normalized =
-    typeof provider.getStatus === 'function' && typeof provider.getCharacters === 'function'
-      ? {
-          kind: 'js-api',
-          isAvailable: () => true,
-          capabilities: ['illustration', 'characters', 'multi'],
-          ...provider,
-        }
-      : wrapGlobalApi(id, provider.name || id, provider);
-
-  registeredProviders.set(id, normalized);
-  const unsubAdapter = registerAdapter(normalized);
+  registeredProviders.set(id, provider);
+  const unsub = registerAdapter(provider);
   emit('providers:changed', { id });
   return () => {
     registeredProviders.delete(id);
-    unsubAdapter();
+    unsub();
     emit('providers:changed', { id, removed: true });
   };
 }
 
-/**
- * List all discovered/registered image providers (JS API + slash commands + custom templates).
- */
 export function getAvailableImageProviders(ctx = getSTContext()) {
-  const rank = (p) => {
-    if (p.kind === 'js-api' && hasNativePromptGenerator(p)) return 0;
-    if (p.kind === 'js-api') return 1;
-    if (p.kind === 'slash') return 2;
-    return 3;
-  };
-  return discoverExternalProviders(ctx)
-    .sort((a, b) => rank(a) - rank(b))
-    .map((p) => ({
-      id: p.id,
-      name: p.name || p.id,
-      kind: p.kind || 'js-api',
-      version: p.version || '1.0',
-      supportsPromptGen: hasNativePromptGenerator(p),
-      available: typeof p.isAvailable === 'function' ? Boolean(p.isAvailable(ctx)) : true,
-    }));
+  return collectProviders().map((p) => ({
+    id: p.id,
+    name: p.name || p.id,
+    kind: p.kind || 'js-api',
+    version: p.version || '1.0',
+    isBaiBaiV1: Boolean(p.isBaiBaiV1),
+    available: typeof p.isAvailable === 'function' ? Boolean(p.isAvailable(ctx)) : true,
+  }));
 }
 
-/**
- * Summary counts for Hub settings display.
- */
 export function getProviderInventory(ctx = getSTContext()) {
-  const list = getAvailableImageProviders(ctx);
+  const providers = getAvailableImageProviders(ctx);
   return {
-    jsCount: list.filter((p) => p.kind === 'js-api' && p.available).length,
-    slashCount: list.filter((p) => p.kind === 'slash').length,
+    baiBaiDetected: Boolean(getBaiBaiApi()),
+    registeredCount: registeredProviders.size,
     allSlashCommands: listAllSlashCommands(ctx),
-    providers: list,
+    providers,
   };
 }
 
-/**
- * Resolve the active provider for a given channel ('single' | 'chapter').
- */
 export function resolveActiveImageProvider(preferredId = null, ctx = getSTContext(), channel = 'single') {
   const settings = ensureExtensionSettings(ctx).reader;
   let pref = preferredId;
   if (!pref) {
-    pref =
-      channel === 'chapter'
-        ? settings.chapterImageAdapterId || 'same'
-        : settings.activeImageAdapterId || 'auto';
+    pref = channel === 'chapter' ? settings.chapterImageAdapterId || 'same' : settings.activeImageAdapterId || 'auto';
   }
-  if (pref === 'same') {
-    pref = settings.activeImageAdapterId || 'auto';
-  }
+  if (pref === 'same') pref = settings.activeImageAdapterId || 'auto';
   if (pref === 'none') return null;
 
-  const all = discoverExternalProviders(ctx);
-  const available = all.filter((p) => (typeof p.isAvailable === 'function' ? Boolean(p.isAvailable(ctx)) : true));
-  if (!available.length) return null;
-
+  const all = collectProviders();
   if (pref && pref !== 'auto') {
-    return available.find((p) => p.id === pref) || null;
+    const picked = all.find((p) => p.id === pref);
+    if (!picked) return null;
+    if (typeof picked.isAvailable === 'function' && !picked.isAvailable(ctx)) return null;
+    return picked;
   }
-  // Auto prefers native JS API providers first, then discovered slash commands
-  return available.find((p) => p.kind === 'js-api') || available.find((p) => p.kind === 'slash') || available[0] || null;
+
+  // 'auto': prefer exact STBaiBaiImage API v1, then explicitly registered providers; never silently fall back to slash
+  const usable = all.filter((p) => p.kind !== 'custom-slash' && (typeof p.isAvailable !== 'function' || p.isAvailable(ctx)));
+  return usable.find((p) => p.id === BAIBAI_PROVIDER_ID) || usable[0] || null;
 }
 
-/**
- * Fetch status for the active (or specified) provider in a channel.
- */
 export async function getActiveProviderStatus(preferredId = null, ctx = getSTContext(), channel = 'single') {
   const settings = ensureExtensionSettings(ctx).reader;
   let pref = preferredId;
   if (!pref) {
-    pref =
-      channel === 'chapter'
-        ? settings.chapterImageAdapterId || 'same'
-        : settings.activeImageAdapterId || 'auto';
+    pref = channel === 'chapter' ? settings.chapterImageAdapterId || 'same' : settings.activeImageAdapterId || 'auto';
   }
-  if (pref === 'same') {
-    pref = settings.activeImageAdapterId || 'auto';
-  }
+  if (pref === 'same') pref = settings.activeImageAdapterId || 'auto';
   if (pref === 'none') {
-    return { available: false, ready: false, providerId: 'none', providerName: '已禁用', label: '已在设置中禁用此通道' };
+    return { available: false, ready: false, configured: false, providerId: 'none', providerName: '已禁用', label: '已在设置中禁用此通道' };
   }
 
   const provider = resolveActiveImageProvider(pref, ctx, channel);
   if (!provider) {
     const label =
       pref === 'custom:single' || pref === 'custom:chapter'
-        ? '请先在书架设置填写自定义斜杠命令'
-        : pref && pref !== 'auto'
-          ? '所选生图插件当前不可用'
-          : '未检测到可用生图插件（可选自定义斜杠命令）';
-    return { available: false, ready: false, providerId: pref, providerName: '未连接', label };
+        ? '请先在「设置 → 高级」填写自定义斜杠命令模板'
+        : pref === BAIBAI_PROVIDER_ID
+          ? '未检测到柏宝绘 API v1（STBaiBaiImage）'
+          : '未检测到柏宝绘 API v1（可在「高级」里配置自定义斜杠命令兜底）';
+    return {
+      available: false,
+      ready: false,
+      configured: false,
+      supportsCharacters: false,
+      backend: null,
+      providerId: pref,
+      providerName: '未连接',
+      label,
+    };
   }
 
-  try {
-    const status =
-      typeof provider.getStatus === 'function'
-        ? await provider.getStatus(ctx)
-        : { available: true, ready: true, label: '已就绪' };
-    return {
-      ...status,
-      available: true,
-      providerId: provider.id,
-      providerName: provider.name || provider.id,
-      kind: provider.kind || 'js-api',
-      supportsPromptGen: hasNativePromptGenerator(provider),
-      label: status.label || `${provider.name || provider.id} 已就绪`,
-    };
-  } catch (err) {
-    return {
-      available: true,
-      ready: false,
-      providerId: provider.id,
-      providerName: provider.name || provider.id,
-      kind: provider.kind || 'js-api',
-      supportsPromptGen: hasNativePromptGenerator(provider),
-      label: `状态读取失败：${err?.message || String(err)}`,
-    };
-  }
+  const status = typeof provider.getStatus === 'function'
+    ? await provider.getStatus(ctx)
+    : { available: true, ready: true, configured: true, label: '已就绪' };
+  return {
+    ...status,
+    available: Boolean(status.available),
+    ready: Boolean(status.ready),
+    configured: Boolean(status.configured ?? status.ready),
+    providerId: provider.id,
+    providerName: provider.name || provider.id,
+    kind: provider.kind || 'js-api',
+    isBaiBaiV1: Boolean(provider.isBaiBaiV1),
+  };
 }
 
-/**
- * Fetch selectable character references from the active provider (JS API providers only).
- */
 export async function getActiveProviderCharacters(preferredId = null, ctx = getSTContext(), channel = 'single') {
   const provider = resolveActiveImageProvider(preferredId, ctx, channel);
   if (!provider || typeof provider.getCharacters !== 'function') return [];
   try {
-    const chars = await provider.getCharacters(ctx);
-    return Array.isArray(chars) ? chars : [];
+    const list = await provider.getCharacters(ctx);
+    return Array.isArray(list) ? list : [];
   } catch {
     return [];
   }
 }
 
 /**
- * Merge a plugin-managed style preset suffix onto a raw scene prompt cleanly.
+ * Only used for custom slash-command fallback (NEVER for STBaiBaiImage API v1).
  */
 export function applyStylePresetToPrompt(prompt, stylePresetId, ctx = getSTContext()) {
   const base = String(prompt || '').trim();
@@ -653,10 +595,47 @@ export function applyStylePresetToPrompt(prompt, stylePresetId, ctx = getSTConte
   return base ? `${base}\n\n${found.suffix.trim()}` : found.suffix.trim();
 }
 
-/**
- * Generate one illustration (`channel: 'single'`) or a multi-image batch (`channel: 'chapter'`)
- * and persist all returned images in IndexedDB + isolated chapter metadata.
- */
+/* -------------------------------------------------------------------------- */
+/* Generation & Persistence (Pure metadata, never modifies message.mes)       */
+/* -------------------------------------------------------------------------- */
+
+function buildBaiBaiRequestFromItem(item, { reader, bookTitle }) {
+  const lockedSize = reader.promptOrientationLock;
+  const size =
+    lockedSize === 'portrait' || lockedSize === 'landscape'
+      ? lockedSize
+      : item?.size === 'landscape'
+        ? 'landscape'
+        : 'portrait';
+
+  const req = {
+    prompt: String(item?.tag || item?.prompt || '').trim(),
+    size,
+    save: reader.baiBaiSaveToGallery !== false,
+    character: String(bookTitle || '').trim() || undefined,
+  };
+  if (reader.promptIncludeNl !== false && item?.nl && String(item.nl).trim()) {
+    req.nl = String(item.nl).trim();
+  }
+  if (item?.negative && String(item.negative).trim()) {
+    req.negative = String(item.negative).trim();
+  }
+  if (Array.isArray(item?.characters) && item.characters.length > 0) {
+    // Do NOT flatten into `prompt` — pass structured array per API v1 contract.
+    req.characters = item.characters
+      .filter((c) => c && c.name && c.tag)
+      .map((c) => ({
+        name: String(c.name).trim(),
+        tag: String(c.tag).trim(),
+        ...(reader.promptIncludeNl !== false && c.nl && String(c.nl).trim() ? { nl: String(c.nl).trim() } : {}),
+      }));
+  }
+  if (typeof item?.seed === 'number' && Number.isFinite(item.seed)) {
+    req.seed = item.seed;
+  }
+  return req;
+}
+
 export async function generateChapterIllustration(
   {
     chapterId,
@@ -665,15 +644,18 @@ export async function generateChapterIllustration(
     paragraphIndex = null,
     rawSelection = '',
     prompt,
+    nl = '',
     negativePrompt = '',
+    characters = [],
     characterIds = [],
     stylePresetId = null,
     providerId = null,
     channel = 'single',
     maxImages = null,
-    aspectRatio = '4:3',
-    structured = null,
+    size = null,
+    seed = undefined,
     promptItems = null,
+    triggerSource = 'manual',
     extraOptions = {},
   },
   callbacks = {},
@@ -681,24 +663,45 @@ export async function generateChapterIllustration(
 ) {
   const safeChannel = channel === 'chapter' ? 'chapter' : 'single';
   const limit = Math.max(1, Number(maxImages) || (safeChannel === 'chapter' ? 8 : 1));
+  const reader = ensureExtensionSettings(ctx).reader;
   const provider = resolveActiveImageProvider(providerId, ctx, safeChannel);
   if (!provider) {
-    throw new Error('当前通道没有可用的生图插件。请先在「书架 → 设置」中选择生图插件。');
+    const err = new Error('当前通道没有可用的生图接口。请确认柏宝绘 API v1 已加载，或在「高级」设置自定义斜杠命令。');
+    err.code = 'not_configured';
+    throw err;
   }
-  if (!chapterId) {
-    throw new Error('缺少章节 ID，无法关联配图。');
+  if (!chapterId) throw new Error('缺少章节 ID，无法关联配图。');
+
+  const bookMeta = ensureBookMetadata(ctx);
+  const status = typeof provider.getStatus === 'function' ? await provider.getStatus(ctx) : null;
+  if (provider.isBaiBaiV1 && status && !status.configured) {
+    const err = new Error(status.label || '柏宝绘后端未配置完成。');
+    err.code = 'not_configured';
+    throw err;
+  }
+  if (provider.isBaiBaiV1 && status && !status.supportsCharacters) {
+    const hasChars =
+      (Array.isArray(characters) && characters.length > 0) ||
+      (Array.isArray(promptItems) && promptItems.some((it) => it?.characters?.length > 0));
+    if (hasChars) {
+      logWarn('柏宝绘', `当前后端（${status.backend}）supportsCharacters=false，按 API v1 约定不把角色拍平进 prompt`);
+    }
   }
 
-  // Multi-item path: when prompt-builder produced multiple structured image prompts (e.g. P2, P6, P10),
-  // invoke the plugin for each item with its own aspect ratio, structured JSON, and paragraph anchor.
+  // Multi-item batch execution
   if (Array.isArray(promptItems) && promptItems.length > 1 && !extraOptions.__singleItemPass) {
     const allRecords = [];
     const items = promptItems.slice(0, limit);
     const parentBatchId = `batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     let firstDataUrl = null;
     for (let i = 0; i < items.length; i++) {
+      if (callbacks.signal?.aborted) {
+        const ab = new Error('已取消生图');
+        ab.code = 'aborted';
+        throw ab;
+      }
       const it = items[i];
-      callbacks.onProgress?.(`正在生成第 ${i + 1} / ${items.length} 张…`);
+      callbacks.onProgress?.(`正在生成第 ${i + 1} / ${items.length} 张…`, { phase: 'generating', index: i + 1, total: items.length });
       const singleRes = await generateChapterIllustration(
         {
           chapterId,
@@ -706,15 +709,18 @@ export async function generateChapterIllustration(
           chapterTitle,
           paragraphIndex: typeof it.paragraphIndex === 'number' ? it.paragraphIndex : paragraphIndex,
           rawSelection: it.rawSelection || rawSelection,
-          prompt: it.prompt,
-          negativePrompt,
+          prompt: it.tag || it.prompt,
+          nl: it.nl || '',
+          negativePrompt: it.negative || negativePrompt,
+          characters: it.characters || [],
           characterIds,
-          stylePresetId: it.skipStyleAppend ? 'none' : stylePresetId,
+          stylePresetId,
           providerId: provider.id,
           channel: 'single',
           maxImages: 1,
-          aspectRatio: it.aspectRatio || aspectRatio,
-          structured: it.structured || null,
+          size: it.size || size,
+          seed: it.seed,
+          triggerSource,
           extraOptions: { ...extraOptions, __singleItemPass: true, __batchId: parentBatchId },
         },
         callbacks,
@@ -733,48 +739,61 @@ export async function generateChapterIllustration(
     };
   }
 
-  const finalPrompt = extraOptions.__skipStyleAppend
-    ? String(prompt || '').trim()
-    : applyStylePresetToPrompt(prompt, stylePresetId, ctx);
-  if (!finalPrompt) {
-    throw new Error('请先生成或输入生图提示词。');
+  let requestPayload;
+  let storedPromptText = '';
+  if (provider.isBaiBaiV1) {
+    requestPayload = buildBaiBaiRequestFromItem(
+      { tag: prompt, prompt, nl, negative: negativePrompt, characters, size, seed },
+      { reader, bookTitle: bookMeta.title },
+    );
+    if (!requestPayload.prompt) {
+      const e = new Error('请先生成或输入生图提示词（tag）。');
+      e.code = 'invalid_args';
+      throw e;
+    }
+    storedPromptText = JSON.stringify(
+      {
+        tag: requestPayload.prompt,
+        ...(requestPayload.nl ? { nl: requestPayload.nl } : {}),
+        ...(requestPayload.characters ? { characters: requestPayload.characters } : {}),
+        size: requestPayload.size,
+      },
+      null,
+      2,
+    );
+  } else {
+    const finalPrompt = applyStylePresetToPrompt(prompt, stylePresetId, ctx);
+    if (!finalPrompt) throw new Error('请先生成或输入生图提示词。');
+    requestPayload = {
+      prompt: finalPrompt,
+      nl: String(nl || '').trim(),
+      negative: String(negativePrompt || '').trim(),
+      characters: Array.isArray(characters) ? characters : [],
+      size: size === 'landscape' ? 'landscape' : 'portrait',
+      channel: safeChannel,
+      maxImages: limit,
+    };
+    storedPromptText = finalPrompt;
   }
 
-  const cleanExtra = { ...extraOptions };
-  delete cleanExtra.__singleItemPass;
-  delete cleanExtra.__batchId;
-  delete cleanExtra.__skipStyleAppend;
-
-  const options = {
-    prompt: finalPrompt,
-    rawSelection: String(rawSelection || '').trim(),
-    structured: structured || null,
-    negativePrompt: String(negativePrompt || '').trim(),
-    characterIds: Array.isArray(characterIds) ? characterIds.filter(Boolean) : [],
-    aspectRatio,
-    channel: safeChannel,
-    maxImages: limit,
-    source: 'st-novel-reader',
-    meta: { chapterId, chapterIndex, chapterTitle, paragraphIndex, channel: safeChannel },
-    ...cleanExtra,
-  };
-
-  const result = await provider.generate(
-    options,
+  const rawResult = await provider.generate(
+    requestPayload,
     {
-      onProgress: (info) => callbacks.onProgress?.(info),
-      onStatus: (info) => callbacks.onStatus?.(info),
-      onError: (err) => callbacks.onError?.(err),
+      signal: callbacks.signal,
+      onProgress: (text, rawPhase) => callbacks.onProgress?.(text, rawPhase),
     },
     ctx,
   );
 
-  const imageList = extractImageUrlsFromAny(result).slice(0, limit);
+  const imageList = provider.isBaiBaiV1
+    ? (rawResult?.dataUrl ? [rawResult.dataUrl] : [])
+    : extractImageUrlsFromAny(rawResult).slice(0, limit);
+
   if (!imageList.length) {
     throw new Error(`${provider.name} 未返回有效的图片数据。`);
   }
 
-  const batchId = `batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const batchId = extraOptions.__batchId || `batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const createdAt = new Date().toISOString();
   const records = [];
 
@@ -786,7 +805,7 @@ export async function generateChapterIllustration(
       chapterId,
       chapterTitle,
       provider: provider.id,
-      prompt: finalPrompt,
+      prompt: storedPromptText,
       batchId,
       channel: safeChannel,
     });
@@ -798,38 +817,35 @@ export async function generateChapterIllustration(
       batchIndex: i,
       batchSize: imageList.length,
       channel: safeChannel,
+      triggerSource,
       chapterId,
       chapterIndex,
       chapterTitle,
       paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null,
       rawSelection: String(rawSelection || prompt).slice(0, 300),
-      prompt: finalPrompt,
-      stylePresetId: stylePresetId && stylePresetId !== 'none' ? stylePresetId : null,
-      characterIds: options.characterIds,
+      prompt: storedPromptText,
+      stylePresetId: !provider.isBaiBaiV1 && stylePresetId && stylePresetId !== 'none' ? stylePresetId : null,
+      characterIds: Array.isArray(characterIds) ? characterIds.filter(Boolean) : [],
       provider: provider.id,
       providerName: provider.name,
       backendMeta:
-        typeof result === 'object' && result
+        typeof rawResult === 'object' && rawResult
           ? {
-              seed: result.seed ?? null,
-              model: result.model ?? null,
-              backend: result.backend ?? null,
+              seed: rawResult.seed ?? null,
+              backend: rawResult.backend ?? null,
+              path: rawResult.path ?? null,
+              charactersApplied: Boolean(rawResult.charactersApplied),
             }
           : {},
       createdAt,
     });
   }
 
-  const bookMeta = ensureBookMetadata(ctx);
-  if (!bookMeta.illustrations || typeof bookMeta.illustrations !== 'object') {
-    bookMeta.illustrations = {};
-  }
-  if (!Array.isArray(bookMeta.illustrations[chapterId])) {
-    bookMeta.illustrations[chapterId] = [];
-  }
-  // Prepend newest batch (keeping order 0..N-1 inside the batch)
-  bookMeta.illustrations[chapterId].unshift(...records);
-  bookMeta.updatedAt = createdAt;
+  const targetMeta = ensureBookMetadata(ctx);
+  if (!targetMeta.illustrations || typeof targetMeta.illustrations !== 'object') targetMeta.illustrations = {};
+  if (!Array.isArray(targetMeta.illustrations[chapterId])) targetMeta.illustrations[chapterId] = [];
+  targetMeta.illustrations[chapterId].unshift(...records);
+  targetMeta.updatedAt = createdAt;
   await saveCurrentChat(ctx);
 
   emit('illustration:added', { chapterId, illustration: records[0], records, batchId, channel: safeChannel });
@@ -843,40 +859,99 @@ export async function generateChapterIllustration(
   };
 }
 
-/**
- * Enqueue a non-blocking background illustration job so reading continues smoothly.
- */
-export function enqueueBackgroundIllustration(params, handlers = {}, ctx = getSTContext()) {
+/* -------------------------------------------------------------------------- */
+/* Background Queue with Deduplication & Rate-Limit Backoff                   */
+/* -------------------------------------------------------------------------- */
+
+export function enqueueBackgroundTask(taskFn, { dedupKey = '', label = '后台任务', handlers = {} } = {}) {
+  if (dedupKey && activeDedupKeys.has(dedupKey)) {
+    logDebug('后台队列', `跳过重复任务: ${label} (${dedupKey})`);
+    return null;
+  }
   const job = {
     id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    params,
+    dedupKey,
+    label,
+    taskFn,
     handlers,
-    ctx,
   };
+  if (dedupKey) activeDedupKeys.add(dedupKey);
   backgroundQueue.push(job);
-  emit('illustration:queued', { jobId: job.id, pendingCount: backgroundQueue.length, chapterId: params.chapterId });
+  logInfo('后台队列', `已入队: ${label}`, { pending: backgroundQueue.length });
+  emit('illustration:queued', { jobId: job.id, pendingCount: getPendingGenerationCount(), label });
   drainBackgroundQueue();
   return job.id;
+}
+
+export function enqueueBackgroundIllustration(params, handlers = {}, ctx = getSTContext()) {
+  const dedupKey = params.dedupKey || '';
+  return enqueueBackgroundTask(
+    (onProgress) => generateChapterIllustration(params, { onProgress }, ctx),
+    {
+      dedupKey,
+      label: params.chapterTitle ? `配图 · ${params.chapterTitle}` : '章节配图',
+      handlers,
+    },
+  );
 }
 
 export function getPendingGenerationCount() {
   return backgroundQueue.length + (queueRunning ? 1 : 0);
 }
 
+export function isQueueRateLimitPaused() {
+  return Date.now() < queuePausedUntil;
+}
+
+export function clearBackgroundQueue() {
+  const dropped = backgroundQueue.splice(0, backgroundQueue.length);
+  for (const job of dropped) {
+    if (job.dedupKey) activeDedupKeys.delete(job.dedupKey);
+  }
+  if (queueResumeTimer) {
+    clearTimeout(queueResumeTimer);
+    queueResumeTimer = null;
+  }
+  queuePausedUntil = 0;
+  logInfo('后台队列', `已清空 ${dropped.length} 个排队任务`);
+}
+
 async function drainBackgroundQueue() {
   if (queueRunning) return;
+  if (Date.now() < queuePausedUntil) {
+    const waitMs = Math.max(1000, queuePausedUntil - Date.now());
+    if (!queueResumeTimer) {
+      queueResumeTimer = setTimeout(() => {
+        queueResumeTimer = null;
+        drainBackgroundQueue();
+      }, waitMs);
+    }
+    return;
+  }
+
   const job = backgroundQueue.shift();
   if (!job) return;
   queueRunning = true;
   try {
-    const res = await generateChapterIllustration(
-      job.params,
-      { onProgress: (info) => job.handlers.onProgress?.(info, job.id) },
-      job.ctx,
-    );
+    const res = await job.taskFn((info) => job.handlers.onProgress?.(info, job.id));
+    if (job.dedupKey) activeDedupKeys.delete(job.dedupKey);
     job.handlers.onSuccess?.(res, job.id);
   } catch (err) {
-    emit('illustration:failed', { jobId: job.id, error: err?.message || String(err) });
+    const code = err?.code || '';
+    if (code === 'rate_limited') {
+      // Back off and put the job back at the front for one deferred retry
+      queuePausedUntil = Date.now() + 25000;
+      logWarn('后台队列', `触发 rate_limited，队列暂停 25 秒后重试: ${job.label}`);
+      if (!job._retriedAfterLimit) {
+        job._retriedAfterLimit = true;
+        backgroundQueue.unshift(job);
+      } else if (job.dedupKey) {
+        activeDedupKeys.delete(job.dedupKey);
+      }
+    } else if (job.dedupKey) {
+      activeDedupKeys.delete(job.dedupKey);
+    }
+    emit('illustration:failed', { jobId: job.id, code, error: err?.message || String(err) });
     job.handlers.onError?.(err, job.id);
   } finally {
     queueRunning = false;
@@ -884,26 +959,21 @@ async function drainBackgroundQueue() {
   }
 }
 
-/**
- * Load all stored illustration metadata + resolved dataUrls for a chapter.
- */
+/* -------------------------------------------------------------------------- */
+/* Stored Illustrations Readers & Removal                                     */
+/* -------------------------------------------------------------------------- */
+
 export async function getChapterIllustrations(chapterId, ctx = getSTContext()) {
   const bookMeta = ensureBookMetadata(ctx);
   const list = bookMeta.illustrations?.[chapterId] || [];
   const resolved = [];
   for (const item of list) {
     const asset = await getMediaAsset(item.assetId);
-    resolved.push({
-      ...item,
-      dataUrl: asset?.dataUrl || null,
-    });
+    resolved.push({ ...item, dataUrl: asset?.dataUrl || null });
   }
   return resolved;
 }
 
-/**
- * Load all stored illustration metadata + resolved dataUrls across the entire book.
- */
 export async function getAllBookIllustrations(ctx = getSTContext()) {
   const bookMeta = ensureBookMetadata(ctx);
   const map = bookMeta.illustrations || {};
@@ -923,9 +993,6 @@ export async function getAllBookIllustrations(ctx = getSTContext()) {
   return all;
 }
 
-/**
- * Delete a chapter illustration metadata entry and its IndexedDB asset.
- */
 export async function removeChapterIllustration(chapterId, illustrationId, ctx = getSTContext()) {
   const bookMeta = ensureBookMetadata(ctx);
   const list = bookMeta.illustrations?.[chapterId];

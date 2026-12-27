@@ -47,20 +47,32 @@ export const DEFAULT_READER_SETTINGS = {
   showIllustrations: true,
   collapseImages: false,
   showEntryButton: true,
-  activeImageAdapterId: 'auto', // Single-image channel: 'auto' | '<providerId>' | 'slash:<cmd>' | 'custom:single' | 'none'
-  chapterImageAdapterId: 'same', // Chapter/multi-image channel: 'same' | 'auto' | '<providerId>' | 'slash:<cmd>' | 'custom:chapter' | 'none'
+  activeImageAdapterId: 'auto', // Single-image channel: 'auto' | 'baibai-v1' | 'custom:single' | 'none'
+  chapterImageAdapterId: 'same', // Chapter/multi-image channel: 'same' | 'auto' | 'baibai-v1' | 'custom:chapter' | 'none'
   customSingleCommand: '', // Optional fallback slash command template, e.g. '/sd {{prompt}}'
   customChapterCommand: '', // Optional fallback slash command template, e.g. '/sd {{prompt}}'
-  promptGenMode: 'auto', // 'auto' | 'plugin' | 'st-llm'
+  promptAssemblyMode: 'independent', // 'independent' | 'preset'
+  promptCastMode: 'auto', // 'auto' | 'char-only' | 'user-only' | 'pair' | 'group'
+  promptOrientationLock: 'auto', // 'auto' | 'portrait' | 'landscape'
   promptOutputFormat: 'json', // 'json' | 'tags'
   promptWrapperMode: 'none', // 'none' | 'bbi_image' | 'image_tag' | 'slash_image' | 'custom'
   customPromptWrapper: '', // e.g. '<bbi_image>{{content}}</bbi_image>'
-  promptIncludeNl: true, // toggle {{#nl}} vs {{^nl}} in prompt spec
+  promptIncludeNl: true, // toggle {{#nl}} vs {{^nl}} in spec & thinking
   promptMaxImagesSingle: 1,
   promptMaxImagesChapter: 4,
-  autoGeneratePromptOnClick: true, // Auto-run prose->prompt step when user clicks generate on raw prose
+  promptRetryCount: 1,
+  promptContextMessages: 2,
+  autoGeneratePromptOnClick: true, // Auto-run prose->tag step when clicking generate on empty textarea
   showThinkingPreview: true,
-  promptSpecText: '', // Empty falls back to DEFAULT_NOVELAI_V5_SPEC in prompt-builder.js
+  promptSpecText: '', // Empty falls back to DEFAULT_NOVELAI_V5_SPEC (spec only)
+  promptThinkingText: '', // Empty falls back to DEFAULT_NOVELAI_V5_THINKING (thinking only)
+  promptJailbreakText: '', // Optional user-provided jailbreak prompt (blank = omitted)
+  baiBaiSaveToGallery: true, // Passed as `save` to STBaiBaiImage API v1
+  autoPrefetchNextChapter: false, // Background silent prefetch for chapter N+1
+  autoPrefetchNextChapterCount: 2, // Images per prefetched next chapter
+  autoPrefetchOnPageFlip: false, // Background silent prefetch every N page flips
+  autoPrefetchPageInterval: 5, // Flip interval
+  autoPrefetchPageCount: 1, // Images per page-flip prefetch
   backgroundGenerate: true,
   selectedStylePresetId: 'none',
   defaultCharacterIds: [],
@@ -245,6 +257,7 @@ export function ensureBookMetadata(ctx = getSTContext()) {
     },
     bookmarks: [],
     illustrations: {}, // { [chapterId]: Array<{ id, assetId, prompt, createdAt, provider, characterIds }> }
+    charLibrary: { entries: [], deltas: {}, updatedAt: null }, // Per-book character appearance memory (deltas keyed by chapterId)
     recoveryIndex: [], // Lightweight metadata backup if message.extra is stripped
   };
 
@@ -264,6 +277,14 @@ export function ensureBookMetadata(ctx = getSTContext()) {
     if (!Array.isArray(existing.bookmarks)) existing.bookmarks = [];
     if (!existing.illustrations || typeof existing.illustrations !== 'object') {
       existing.illustrations = {};
+    }
+    if (!existing.charLibrary || typeof existing.charLibrary !== 'object') {
+      existing.charLibrary = { entries: [], deltas: {}, updatedAt: null };
+    } else {
+      if (!Array.isArray(existing.charLibrary.entries)) existing.charLibrary.entries = [];
+      if (!existing.charLibrary.deltas || typeof existing.charLibrary.deltas !== 'object') {
+        existing.charLibrary.deltas = {};
+      }
     }
     if (!Array.isArray(existing.recoveryIndex)) existing.recoveryIndex = [];
   }
@@ -661,3 +682,302 @@ export async function deleteBookBackup(chatKey) {
     }
   });
 }
+
+/* -------------------------------------------------------------------------- */
+/* Per-Book Character Appearance Memory (Delta Replay by Chapter Order)       */
+/* -------------------------------------------------------------------------- */
+
+export const CHAR_TAG_FIELDS = ['fandom', 'sex', 'hair', 'eyes', 'skin', 'body', 'extra', 'outfit'];
+
+export function emptyCharFields() {
+  return {
+    fandom: '',
+    sex: '',
+    hair: '',
+    eyes: '',
+    skin: '',
+    body: '',
+    extra: '',
+    outfit: '',
+  };
+}
+
+export function formatCharEntryTag(entry) {
+  if (!entry) return '';
+  if (typeof entry.tag === 'string' && entry.tag.trim()) return entry.tag.trim();
+  if (typeof entry.raw === 'string' && entry.raw.trim()) return entry.raw.trim();
+  const fields = entry.fields || {};
+  const parts = [];
+  for (const key of CHAR_TAG_FIELDS) {
+    const v = String(fields[key] || '').trim();
+    if (v) parts.push(v);
+  }
+  return parts.join(', ');
+}
+
+function cloneCharEntry(raw, fallbackSource = 'ai', fallbackScope = 'book') {
+  const fields = { ...emptyCharFields() };
+  if (raw?.fields && typeof raw.fields === 'object') {
+    for (const k of CHAR_TAG_FIELDS) {
+      if (typeof raw.fields[k] === 'string' && raw.fields[k].trim()) {
+        fields[k] = raw.fields[k].trim();
+      }
+    }
+  }
+  const entry = {
+    name: String(raw?.name || '').trim(),
+    fields,
+    raw: typeof raw?.raw === 'string' ? raw.raw.trim() : '',
+    tag: typeof raw?.tag === 'string' ? raw.tag.trim() : '',
+    nl: typeof raw?.nl === 'string' ? raw.nl.trim() : '',
+    source: raw?.source || fallbackSource,
+    scope: raw?.scope || fallbackScope,
+    locked: Boolean(raw?.locked || raw?.scope === 'global'),
+    desc: typeof raw?.desc === 'string' ? raw.desc.trim() : '',
+    updatedAt: raw?.updatedAt || null,
+  };
+  if (!entry.tag) entry.tag = formatCharEntryTag(entry);
+  return entry;
+}
+
+export function ensureCharLibrary(bookMeta) {
+  if (!bookMeta || typeof bookMeta !== 'object') {
+    return { entries: [], deltas: {}, updatedAt: null };
+  }
+  if (!bookMeta.charLibrary || typeof bookMeta.charLibrary !== 'object') {
+    bookMeta.charLibrary = { entries: [], deltas: {}, updatedAt: null };
+  }
+  if (!Array.isArray(bookMeta.charLibrary.entries)) bookMeta.charLibrary.entries = [];
+  if (!bookMeta.charLibrary.deltas || typeof bookMeta.charLibrary.deltas !== 'object') {
+    bookMeta.charLibrary.deltas = {};
+  }
+  return bookMeta.charLibrary;
+}
+
+/**
+ * Apply an ordered list of character ops to a Map<name, entry>, skipping locked names.
+ */
+function applyOpsToCharMap(charMap, ops, lockedNames) {
+  if (!Array.isArray(ops)) return;
+  for (const op of ops) {
+    if (!op || typeof op !== 'object') continue;
+    const name = String(op.name || '').trim();
+    if (!name || (lockedNames && lockedNames.has(name))) continue;
+    const field = String(op.field || '').trim();
+
+    if (field === 'new') {
+      if (charMap.has(name)) continue;
+      let parsedFields = { ...emptyCharFields() };
+      let rawStr = '';
+      if (op.fields && typeof op.fields === 'object') {
+        for (const k of CHAR_TAG_FIELDS) {
+          if (typeof op.fields[k] === 'string' && op.fields[k].trim()) {
+            parsedFields[k] = op.fields[k].trim();
+          }
+        }
+      } else if (typeof op.value === 'string' && op.value.trim().startsWith('{')) {
+        try {
+          const obj = JSON.parse(op.value);
+          for (const k of CHAR_TAG_FIELDS) {
+            if (typeof obj[k] === 'string' && obj[k].trim()) parsedFields[k] = obj[k].trim();
+          }
+        } catch {
+          rawStr = op.value.trim();
+        }
+      } else if (typeof op.value === 'string') {
+        rawStr = op.value.trim();
+      }
+      const next = cloneCharEntry(
+        {
+          name,
+          fields: parsedFields,
+          raw: rawStr,
+          nl: typeof op.nl === 'string' ? op.nl.trim() : '',
+          source: 'ai',
+          scope: 'book',
+          locked: false,
+          desc: typeof op.reason === 'string' ? op.reason.trim() : '',
+        },
+        'ai',
+        'book',
+      );
+      charMap.set(name, next);
+      continue;
+    }
+
+    const existing = charMap.get(name);
+    if (!existing) continue;
+
+    if (field === 'nl') {
+      const val = String(op.value || op.nl || '').trim();
+      if (val) existing.nl = val;
+    } else if (field === 'raw') {
+      const val = String(op.value || '').trim();
+      if (val) {
+        existing.raw = val;
+        existing.tag = val;
+      }
+    } else if (CHAR_TAG_FIELDS.includes(field)) {
+      const val = String(op.value || '').trim();
+      if (val) {
+        existing.fields = { ...(existing.fields || emptyCharFields()), [field]: val };
+        existing.raw = '';
+        existing.tag = formatCharEntryTag(existing);
+      }
+    }
+    if (typeof op.reason === 'string' && op.reason.trim()) {
+      existing.desc = op.reason.trim();
+    }
+  }
+}
+
+/**
+ * Compute the merged character library snapshot as seen BEFORE `targetChapterIndex`.
+ * Combines read-only STBaiBaiImage entries (global entries are locked) +
+ * manual book entries + chapter deltas strictly from chapterIndex < targetChapterIndex.
+ */
+export function computeBookCharSnapshotBeforeChapter(bookMeta, targetChapterIndex = Infinity, globalEntries = []) {
+  const lib = ensureCharLibrary(bookMeta);
+  const charMap = new Map();
+  const lockedNames = new Set();
+
+  // 1) Read-only entries from STBaiBaiImage.getCharacters()
+  for (const g of Array.isArray(globalEntries) ? globalEntries : []) {
+    if (!g || !g.name) continue;
+    const entry = cloneCharEntry(g, g.source || 'manual', g.scope || 'chat');
+    entry.fromBaiBai = true;
+    if (entry.scope === 'global') {
+      entry.locked = true;
+      lockedNames.add(entry.name);
+    }
+    charMap.set(entry.name, entry);
+  }
+
+  // 2) Manual book-level entries (can lock against AI changes)
+  for (const m of lib.entries) {
+    if (!m || !m.name) continue;
+    const existing = charMap.get(m.name);
+    if (existing?.fromBaiBai && existing.locked) continue;
+    const entry = cloneCharEntry(m, m.source || 'manual', 'book');
+    entry.fromBaiBai = false;
+    if (entry.locked) lockedNames.add(entry.name);
+    charMap.set(entry.name, entry);
+  }
+
+  // 3) Replay AI deltas strictly for chapters before targetChapterIndex (prevents spoilers)
+  const deltaList = Object.entries(lib.deltas || {})
+    .map(([chapterId, d]) => ({
+      chapterId,
+      chapterIndex: Number.isFinite(Number(d?.chapterIndex)) ? Number(d.chapterIndex) : 0,
+      ops: Array.isArray(d?.ops) ? d.ops : [],
+    }))
+    .filter((d) => d.chapterIndex < targetChapterIndex)
+    .sort((a, b) => a.chapterIndex - b.chapterIndex);
+
+  for (const d of deltaList) {
+    applyOpsToCharMap(charMap, d.ops, lockedNames);
+  }
+
+  return {
+    entries: Array.from(charMap.values()),
+    lockedNames,
+    deltaCount: deltaList.length,
+  };
+}
+
+/**
+ * Record AI-reported character changes for a chapter (skipping locked names).
+ */
+export function recordBookCharChanges(bookMeta, chapterId, chapterIndex, changes, lockedNames = new Set()) {
+  if (!bookMeta || !chapterId || !Array.isArray(changes) || !changes.length) return 0;
+  const lib = ensureCharLibrary(bookMeta);
+  const effective = changes.filter((ch) => {
+    const name = String(ch?.name || '').trim();
+    return name && !lockedNames.has(name);
+  });
+  if (!effective.length) return 0;
+
+  const existing = lib.deltas[chapterId];
+  const prevOps = Array.isArray(existing?.ops) ? existing.ops : [];
+  // Merge by (name + field + position) to avoid duplicate bloat on re-generation
+  const keyOf = (op) => `${op.name}\u0000${op.field}\u0000${op.position || ''}`;
+  const seen = new Map();
+  for (const op of prevOps) seen.set(keyOf(op), op);
+  for (const op of effective) {
+    seen.set(keyOf(op), {
+      name: String(op.name || '').trim(),
+      field: String(op.field || '').trim(),
+      value: typeof op.value === 'string' ? op.value : '',
+      fields: op.fields && typeof op.fields === 'object' ? op.fields : undefined,
+      nl: typeof op.nl === 'string' && op.nl.trim() ? op.nl.trim() : undefined,
+      reason: typeof op.reason === 'string' ? op.reason.trim() : '',
+      position: typeof op.position === 'string' ? op.position : '',
+      sourceLine: Number.isFinite(Number(op.sourceLine)) ? Number(op.sourceLine) : 0,
+    });
+  }
+  const nowIso = new Date().toISOString();
+  lib.deltas[chapterId] = {
+    chapterIndex: Number.isFinite(Number(chapterIndex)) ? Number(chapterIndex) : 0,
+    ops: Array.from(seen.values()),
+    updatedAt: nowIso,
+  };
+  lib.updatedAt = nowIso;
+  bookMeta.updatedAt = nowIso;
+  return effective.length;
+}
+
+/**
+ * Manually add or update a book-level character profile.
+ */
+export function upsertManualBookCharacter(bookMeta, entryInput) {
+  const lib = ensureCharLibrary(bookMeta);
+  const name = String(entryInput?.name || '').trim();
+  if (!name) throw new Error('角色名称不能为空。');
+  const next = cloneCharEntry(
+    {
+      ...entryInput,
+      name,
+      source: 'manual',
+      scope: 'book',
+      updatedAt: new Date().toISOString(),
+    },
+    'manual',
+    'book',
+  );
+  const idx = lib.entries.findIndex((e) => e.name === name);
+  if (idx >= 0) lib.entries[idx] = next;
+  else lib.entries.push(next);
+  lib.updatedAt = next.updatedAt;
+  bookMeta.updatedAt = next.updatedAt;
+  return next;
+}
+
+/**
+ * Remove a book-level manual character entry (and optionally its AI deltas).
+ */
+export function removeManualBookCharacter(bookMeta, name, { removeDeltas = true } = {}) {
+  const lib = ensureCharLibrary(bookMeta);
+  const target = String(name || '').trim();
+  if (!target) return false;
+  const beforeLen = lib.entries.length;
+  lib.entries = lib.entries.filter((e) => e.name !== target);
+  let removed = lib.entries.length !== beforeLen;
+  if (removeDeltas && lib.deltas) {
+    for (const [cid, delta] of Object.entries(lib.deltas)) {
+      if (!Array.isArray(delta?.ops)) continue;
+      const filtered = delta.ops.filter((op) => op.name !== target);
+      if (filtered.length !== delta.ops.length) {
+        removed = true;
+        if (filtered.length) delta.ops = filtered;
+        else delete lib.deltas[cid];
+      }
+    }
+  }
+  if (removed) {
+    const nowIso = new Date().toISOString();
+    lib.updatedAt = nowIso;
+    bookMeta.updatedAt = nowIso;
+  }
+  return removed;
+}
+
