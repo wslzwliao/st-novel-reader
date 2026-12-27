@@ -21,29 +21,36 @@ const IDB_VERSION = 1;
 const IDB_STORE = 'assets';
 
 export const DEFAULT_READER_SETTINGS = {
-  theme: 'paper', // 'paper' | 'light' | 'sepia' | 'sage' | 'night'
-  fontFamily: 'serif-cn', // 'serif-cn' | 'sans-cn' | 'system' | 'mono'
+  theme: 'parchment', // 'paper' | 'parchment' | 'linen' | 'sage' | 'sky' | 'blush' | 'charcoal' | 'night' | 'oled'
+  pageTurnMode: 'scroll', // 'scroll' | 'slide'
+  fontFamily: 'serif-cn', // 'serif-cn' | 'kai-cn' | 'sans-cn' | 'system' | 'mono'
   fontSize: 18,
   lineHeight: 1.9,
   paragraphSpacing: 16,
   contentWidth: 740,
+  horizontalPadding: 24,
   textIndent: true,
-  customBg: '#f6f2ea',
-  customText: '#23201c',
+  customBg: '#f3ecdc',
+  customText: '#2c2419',
   useCustomColors: false,
   autoRestoreProgress: true,
   showIllustrations: true,
+  collapseImages: false,
   showEntryButton: true,
   writeLegacyMarker: false, // OFF by default so message.mes stays 100% pure
   suppressChatDomDuringImport: true,
 };
 
 export const THEME_PRESETS = {
-  paper: { label: '暖纸', bg: '#f6f2ea', surface: '#efe9dd', text: '#24201b', muted: '#6b6358', border: '#dfd6c5', accent: '#7c3f2c', dark: false },
-  light: { label: '纯白', bg: '#ffffff', surface: '#f5f5f4', text: '#1c1917', muted: '#64748b', border: '#e5e5e4', accent: '#1e3a8a', dark: false },
-  sepia: { label: '羊皮', bg: '#efe4cc', surface: '#e6d8b9', text: '#3b2f21', muted: '#705c45', border: '#d5c4a1', accent: '#854d0e', dark: false },
-  sage:  { label: '护眼', bg: '#e6efe5', surface: '#dae6d9', text: '#1f2d21', muted: '#526554', border: '#c7d8c5', accent: '#1f5e3b', dark: false },
-  night: { label: '夜间', bg: '#151619', surface: '#1e2025', text: '#d8d5cf', muted: '#8f8b82', border: '#2e3138', accent: '#c99366', dark: true },
+  paper:     { label: '纸白', bg: '#faf9f6', surface: '#ffffff', text: '#22201d', muted: '#7a756c', border: 'rgba(28,27,25,0.1)', accent: '#2f4b7c', dark: false },
+  parchment: { label: '羊皮', bg: '#f3ecdc', surface: '#faf6ec', text: '#2c2419', muted: '#736149', border: 'rgba(44,36,25,0.12)', accent: '#843a24', dark: false },
+  linen:     { label: '亚麻', bg: '#f5ebe0', surface: '#fbf5ef', text: '#332720', muted: '#7c6558', border: 'rgba(51,39,32,0.11)', accent: '#7c3f2c', dark: false },
+  sage:      { label: '护眼', bg: '#eaf0e8', surface: '#f4f7f2', text: '#1f2a22', muted: '#55685a', border: 'rgba(31,42,34,0.11)', accent: '#24583c', dark: false },
+  sky:       { label: '淡蓝', bg: '#e7f0f7', surface: '#f3f8fc', text: '#1d2833', muted: '#55687a', border: 'rgba(29,40,51,0.11)', accent: '#2f4b7c', dark: false },
+  blush:     { label: '浅粉', bg: '#f6eaee', surface: '#fcf4f6', text: '#332026', muted: '#7a5964', border: 'rgba(51,32,38,0.11)', accent: '#8f3a55', dark: false },
+  charcoal:  { label: '石墨', bg: '#26282c', surface: '#303338', text: '#d4d1c9', muted: '#98948b', border: 'rgba(212,209,201,0.12)', accent: '#7da2df', dark: true },
+  night:     { label: '夜间', bg: '#16181c', surface: '#1e2025', text: '#d7d4cd', muted: '#8f8b82', border: 'rgba(215,212,205,0.11)', accent: '#c99366', dark: true },
+  oled:      { label: '纯黑', bg: '#000000', surface: '#111214', text: '#cfccc5', muted: '#85827a', border: 'rgba(207,204,197,0.14)', accent: '#c99366', dark: true },
 };
 
 /**
