@@ -482,3 +482,168 @@ export function stripLegacyCommentMarker(text) {
   const raw = String(text ?? '');
   return raw.replace(LEGACY_COMMENT_REGEX, '');
 }
+
+/* -------------------------------------------------------------------------- */
+/* Inline Illustration Markers for Chat Message Sync (`message.mes`)          */
+/* -------------------------------------------------------------------------- */
+
+const INLINE_ILL_START_RE = /^<!--\s*stnr-ill:([^\s>]+)\s*-->$/;
+const INLINE_ILL_END_RE = /^<!--\s*\/stnr-ill\s*-->$/;
+
+/**
+ * Strip all `<!-- stnr-ill:<id> --> ... <!-- /stnr-ill -->` blocks so
+ * displayed prose, content hashes, and paragraph indices remain stable.
+ */
+export function stripInlineIllustrationBlocks(text) {
+  const raw = String(text ?? '');
+  if (!raw.includes('<!-- stnr-ill:')) return raw;
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.split(/\r?\n/);
+  const out = [];
+  let insideBlock = false;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!insideBlock && INLINE_ILL_START_RE.test(trimmed)) {
+      insideBlock = true;
+      continue;
+    }
+    if (insideBlock) {
+      if (INLINE_ILL_END_RE.test(trimmed)) insideBlock = false;
+      continue;
+    }
+    out.push(lines[i]);
+  }
+  return out.join(eol);
+}
+
+function escapeMarkdownAlt(text) {
+  return String(text || '配图')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[\[\]()]/g, ' ')
+    .trim()
+    .slice(0, 48) || '配图';
+}
+
+/**
+ * Format an inline illustration block wrapped in invisible HTML comments so it
+ * renders natively in SillyTavern chat and can be stripped/removed deterministically.
+ */
+export function formatInlineIllustrationBlock(record, imageUrl, format = 'markdown') {
+  const id = String(record?.id || '').replace(/[^\w-]/g, '');
+  if (!id) return '';
+
+  if (format === 'bbi_image') {
+    const rawPrompt = String(record?.prompt || '').trim();
+    let inner = rawPrompt;
+    try {
+      const parsed = JSON.parse(rawPrompt);
+      if (parsed && typeof parsed === 'object') {
+        inner = JSON.stringify(parsed);
+      }
+    } catch {
+      inner = JSON.stringify({ tag: rawPrompt });
+    }
+    return `<!-- stnr-ill:${id} -->\n<bbi_image>${inner}</bbi_image>\n<!-- /stnr-ill -->`;
+  }
+
+  const safeUrl = String(imageUrl || '').trim();
+  if (!safeUrl) return '';
+  const alt = escapeMarkdownAlt(record?.rawSelection || record?.chapterTitle || '配图');
+  // Wrap path containing spaces/parens in angle brackets for CommonMark safety
+  const wrappedUrl = /[\s()]/.test(safeUrl) ? `<${safeUrl}>` : safeUrl;
+  return `<!-- stnr-ill:${id} -->\n![${alt}](${wrappedUrl})\n<!-- /stnr-ill -->`;
+}
+
+/**
+ * Insert an inline illustration block directly after the given original prose
+ * line (`paragraphIndex`), ignoring already-injected `stnr-ill` blocks so
+ * line indices stay aligned with `reader.js`.
+ */
+export function insertInlineIllustrationIntoMessage(mes, paragraphIndex, blockText, { id = '' } = {}) {
+  const raw = String(mes ?? '');
+  const block = String(blockText || '').trim();
+  if (!block) return raw;
+
+  // Avoid duplicate insertion of the exact same illustration ID
+  if (id && raw.includes(`<!-- stnr-ill:${id} -->`)) {
+    return raw;
+  }
+
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const blockLines = block.split(/\r?\n/);
+
+  if (typeof paragraphIndex !== 'number' || !Number.isFinite(paragraphIndex) || paragraphIndex < 0) {
+    return raw ? `${blockLines.join(eol)}${eol}${raw}` : blockLines.join(eol);
+  }
+
+  const lines = raw.split(/\r?\n/);
+  let proseLineIdx = -1;
+  let insideBlock = false;
+  let insertAt = lines.length;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!insideBlock && INLINE_ILL_START_RE.test(trimmed)) {
+      insideBlock = true;
+      continue;
+    }
+    if (insideBlock) {
+      if (INLINE_ILL_END_RE.test(trimmed)) {
+        insideBlock = false;
+        // Stack immediately after any existing block anchored to our target line
+        if (proseLineIdx === paragraphIndex) {
+          insertAt = i + 1;
+        }
+      }
+      continue;
+    }
+    proseLineIdx += 1;
+    if (proseLineIdx === paragraphIndex) {
+      insertAt = i + 1;
+      // Keep scanning to skip any existing stnr-ill block attached to this exact line
+      let j = i + 1;
+      while (j < lines.length && INLINE_ILL_START_RE.test(lines[j].trim())) {
+        j += 1;
+        while (j < lines.length && !INLINE_ILL_END_RE.test(lines[j].trim())) j += 1;
+        if (j < lines.length) j += 1;
+        insertAt = j;
+      }
+      break;
+    }
+  }
+
+  const nextLines = [...lines.slice(0, insertAt), ...blockLines, ...lines.slice(insertAt)];
+  return nextLines.join(eol);
+}
+
+/**
+ * Remove a specific `<!-- stnr-ill:<id> --> ... <!-- /stnr-ill -->` block from `mes`.
+ */
+export function removeInlineIllustrationFromMessage(mes, illustrationId) {
+  const raw = String(mes ?? '');
+  const id = String(illustrationId || '').trim();
+  if (!id || !raw.includes(`<!-- stnr-ill:${id} -->`)) {
+    return { text: raw, removed: false };
+  }
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.split(/\r?\n/);
+  const out = [];
+  let removing = false;
+  let removed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    const m = trimmed.match(INLINE_ILL_START_RE);
+    if (!removing && m && m[1] === id) {
+      removing = true;
+      removed = true;
+      continue;
+    }
+    if (removing) {
+      if (INLINE_ILL_END_RE.test(trimmed)) removing = false;
+      continue;
+    }
+    out.push(lines[i]);
+  }
+  return { text: out.join(eol), removed };
+}
+

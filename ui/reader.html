@@ -77,7 +77,7 @@
           <h3 class="stnr-cfg-title">生图插件连接</h3>
           <button type="button" class="stnr-text-btn" id="stnr-hub-refresh-providers">刷新状态</button>
         </div>
-        <p class="stnr-cfg-hint">已移除旧版模糊插件猜测，仅精准接入柏宝绘公开接口 <code>STBaiBaiImage</code> API v1（或手动注册插件 / 下方高级斜杠兜底）。全程不改写小说原文。</p>
+        <p class="stnr-cfg-hint">仅精准接入柏宝绘公开接口 <code>STBaiBaiImage</code> API v1（或手动注册插件 / 下方高级斜杠兜底）。生成图片默认同步插入聊天原文对应段落下方（删除配图时也会同步移除）。</p>
 
         <div class="stnr-field">
           <div class="stnr-field-label">单图通道</div>
@@ -101,7 +101,18 @@
             <option value="landscape">锁定横图（landscape）</option>
           </select>
         </div>
+        <div class="stnr-field">
+          <div class="stnr-field-label">写入聊天原文格式</div>
+          <select id="stnr-hub-chat-img-format" class="stnr-input">
+            <option value="markdown">Markdown 图片 ![...](/user/images/...)（推荐，酒馆直接显示）</option>
+            <option value="bbi_image">&lt;bbi_image&gt; 柏宝绘标签格式</option>
+          </select>
+        </div>
         <div class="stnr-toggle-list">
+          <label class="stnr-field-row">
+            <span>将配图同步写入聊天原文对应段落（message.mes）</span>
+            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="writeImagesToChatMessage" />
+          </label>
           <label class="stnr-field-row">
             <span>同时存入柏宝绘图库（save: true，按书名归档）</span>
             <input type="checkbox" class="stnr-checkbox" data-setting-toggle="baiBaiSaveToGallery" />

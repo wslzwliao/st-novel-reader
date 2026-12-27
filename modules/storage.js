@@ -68,6 +68,8 @@ export const DEFAULT_READER_SETTINGS = {
   promptThinkingText: '', // Empty falls back to DEFAULT_NOVELAI_V5_THINKING (thinking only)
   promptJailbreakText: '', // Optional user-provided jailbreak prompt (blank = omitted)
   baiBaiSaveToGallery: true, // Passed as `save` to STBaiBaiImage API v1
+  writeImagesToChatMessage: true, // Insert generated images right below the corresponding paragraph in message.mes
+  chatMessageImageFormat: 'markdown', // 'markdown' | 'bbi_image'
   autoPrefetchNextChapter: false, // Background silent prefetch for chapter N+1
   autoPrefetchNextChapterCount: 2, // Images per prefetched next chapter
   autoPrefetchOnPageFlip: false, // Background silent prefetch every N page flips
@@ -77,7 +79,7 @@ export const DEFAULT_READER_SETTINGS = {
   selectedStylePresetId: 'none',
   defaultCharacterIds: [],
   stylePresets: DEFAULT_STYLE_PRESETS.map((p) => ({ ...p })),
-  writeLegacyMarker: false, // OFF by default so message.mes stays 100% pure
+  writeLegacyMarker: false, // OFF by default (only affects chapter import marker)
   suppressChatDomDuringImport: true,
 };
 

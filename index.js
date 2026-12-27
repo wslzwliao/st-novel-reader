@@ -1878,6 +1878,7 @@ async function runSilentAutoPrefetch({ chapterIndex, units, maxImages, dedupKey,
           channel: items.length > 1 ? 'chapter' : 'single',
           maxImages: items.length,
           triggerSource: 'auto-prefetch',
+          extraOptions: { messageIndex: chapter.messageIndex },
         },
         { onProgress },
         ctx,
@@ -2132,6 +2133,7 @@ async function refreshHubProvidersUI() {
     if (node) node.value = val;
   };
   bindVal('#stnr-hub-orientation-lock', reader.promptOrientationLock || 'auto');
+  bindVal('#stnr-hub-chat-img-format', reader.chatMessageImageFormat || 'markdown');
   bindVal('#stnr-hub-assembly-mode', reader.promptAssemblyMode || 'independent');
   bindVal('#stnr-hub-cast-mode', reader.promptCastMode || 'auto');
   bindVal('#stnr-hub-prompt-output-format', reader.promptOutputFormat || 'json');
@@ -2687,6 +2689,9 @@ function bindEvents() {
   });
   el.querySelector('#stnr-hub-orientation-lock')?.addEventListener('change', (e) => {
     updateReaderSettings({ promptOrientationLock: e.target.value });
+  });
+  el.querySelector('#stnr-hub-chat-img-format')?.addEventListener('change', (e) => {
+    updateReaderSettings({ chatMessageImageFormat: e.target.value });
   });
   el.querySelector('#stnr-hub-custom-single-cmd').addEventListener('change', (e) => {
     updateReaderSettings({ customSingleCommand: e.target.value.trim() });
@@ -3421,6 +3426,7 @@ function bindEvents() {
         channel,
         maxImages: promptItems ? promptItems.length : channel === 'chapter' ? Number(reader.promptMaxImagesChapter || 4) : 1,
         triggerSource: 'manual',
+        extraOptions: { messageIndex: ch.messageIndex },
       };
 
       if (useBg) {

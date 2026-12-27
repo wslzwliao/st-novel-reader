@@ -15,9 +15,15 @@
  * Original novel prose (`message.mes`) is NEVER modified.
  */
 
+import {
+  formatInlineIllustrationBlock,
+  insertInlineIllustrationIntoMessage,
+  removeInlineIllustrationFromMessage,
+} from './chapter-parser.js';
 import { emit, registerAdapter } from './integrations.js';
 import { logDebug, logError, logInfo, logWarn } from './logger.js';
 import {
+  EXTRA_KEY,
   deleteMediaAsset,
   ensureBookMetadata,
   ensureExtensionSettings,
@@ -868,15 +874,55 @@ export async function generateChapterIllustration(
   if (!Array.isArray(targetMeta.illustrations[chapterId])) targetMeta.illustrations[chapterId] = [];
   targetMeta.illustrations[chapterId].unshift(...records);
   targetMeta.updatedAt = createdAt;
+  // Optionally sync generated image block directly into the corresponding paragraph of `message.mes`
+  let syncedToChat = 0;
+  if (reader.writeImagesToChatMessage !== false) {
+    const mIdx = findChapterMessageIndex(ctx, chapterId, extraOptions?.messageIndex);
+    const msg = mIdx >= 0 ? ctx.chat[mIdx] : null;
+    if (msg && typeof msg.mes === 'string') {
+      const format = reader.chatMessageImageFormat === 'bbi_image' ? 'bbi_image' : 'markdown';
+      let nextMes = msg.mes;
+      for (let i = 0; i < records.length; i++) {
+        const rec = records[i];
+        const rawUrl = imageList[i];
+        const persistedUrl = rec.backendMeta?.path || (isNonBase64Url(rawUrl) ? rawUrl : '');
+        if (format === 'markdown' && !persistedUrl) {
+          logWarn('原文写入', `第 ${i + 1} 张仅返回 base64 无文件路径，为防止撑爆聊天记录，仅保存于阅读器图库（可在柏宝绘开启「存入图库」）`);
+          continue;
+        }
+        const block = formatInlineIllustrationBlock(rec, persistedUrl, format);
+        if (!block) continue;
+        const updated = insertInlineIllustrationIntoMessage(nextMes, rec.paragraphIndex, block, { id: rec.id });
+        if (updated !== nextMes) {
+          nextMes = updated;
+          syncedToChat += 1;
+        }
+      }
+      if (syncedToChat > 0) {
+        msg.mes = nextMes;
+        refreshChatMessageDom(ctx, mIdx, msg);
+      }
+    } else {
+      logWarn('原文写入', `未在当前聊天中找到章节 ${chapterId} 对应的消息，已仅保存在阅读器元数据中`);
+    }
+  }
+
   await saveCurrentChat(ctx);
   const anchorDesc = typeof paragraphIndex === 'number' && paragraphIndex >= 0 ? `第 ${paragraphIndex + 1} 段下方` : '章首';
-  logInfo('插图', `已保存 ${records.length} 张配图到「${chapterTitle || chapterId}」${anchorDesc}（不改写原文）`, {
-    chapterId,
-    paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null,
-    source: imageSource,
-  });
+  logInfo(
+    '插图',
+    syncedToChat > 0
+      ? `已保存 ${records.length} 张配图并写入聊天原文${anchorDesc}（同步 ${syncedToChat} 张）`
+      : `已保存 ${records.length} 张配图到「${chapterTitle || chapterId}」${anchorDesc}`,
+    {
+      chapterId,
+      paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null,
+      source: imageSource,
+      syncedToChat,
+    },
+  );
 
-  emit('illustration:added', { chapterId, illustration: records[0], records, batchId, channel: safeChannel });
+  emit('illustration:added', { chapterId, illustration: records[0], records, batchId, channel: safeChannel, syncedToChat });
   return {
     record: records[0],
     records,
@@ -1022,6 +1068,40 @@ export async function getAllBookIllustrations(ctx = getSTContext()) {
   return all;
 }
 
+function isNonBase64Url(str) {
+  const s = String(str || '').trim();
+  if (!s || /^data:/i.test(s)) return false;
+  return true;
+}
+
+function findChapterMessageIndex(ctx, chapterId, hintIndex = null) {
+  const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+  if (typeof hintIndex === 'number' && hintIndex >= 0 && hintIndex < chat.length) {
+    const hinted = chat[hintIndex];
+    if (hinted?.extra?.[EXTRA_KEY]?.chapterId === chapterId) return hintIndex;
+  }
+  for (let i = 0; i < chat.length; i++) {
+    if (chat[i]?.extra?.[EXTRA_KEY]?.chapterId === chapterId) return i;
+  }
+  // Fallback: match recoveryIndex entry if message.extra was stripped
+  const meta = ctx?.chatMetadata?.[EXTRA_KEY];
+  const rec = Array.isArray(meta?.recoveryIndex) ? meta.recoveryIndex.find((r) => r?.chapterId === chapterId) : null;
+  if (rec && typeof rec.messageIndex === 'number' && rec.messageIndex >= 0 && rec.messageIndex < chat.length) {
+    return rec.messageIndex;
+  }
+  return -1;
+}
+
+function refreshChatMessageDom(ctx, messageIndex, msg) {
+  try {
+    if (typeof ctx?.updateMessageBlock === 'function') {
+      ctx.updateMessageBlock(messageIndex, msg);
+    }
+  } catch {
+    // Non-fatal: chat array is source of truth
+  }
+}
+
 export async function removeChapterIllustration(chapterId, illustrationId, ctx = getSTContext()) {
   const bookMeta = ensureBookMetadata(ctx);
   const list = bookMeta.illustrations?.[chapterId];
@@ -1030,6 +1110,18 @@ export async function removeChapterIllustration(chapterId, illustrationId, ctx =
   if (!target) return false;
   bookMeta.illustrations[chapterId] = list.filter((item) => item.id !== illustrationId);
   await deleteMediaAsset(target.assetId);
+
+  // Also strip the matching inline illustration block from `message.mes` if present
+  const mIdx = findChapterMessageIndex(ctx, chapterId);
+  if (mIdx >= 0 && typeof ctx.chat[mIdx]?.mes === 'string') {
+    const res = removeInlineIllustrationFromMessage(ctx.chat[mIdx].mes, illustrationId);
+    if (res.removed) {
+      ctx.chat[mIdx].mes = res.text;
+      refreshChatMessageDom(ctx, mIdx, ctx.chat[mIdx]);
+      logInfo('原文写入', `已同步移除聊天原文中的配图标记 (${illustrationId})`);
+    }
+  }
+
   bookMeta.updatedAt = new Date().toISOString();
   await saveCurrentChat(ctx);
   return true;

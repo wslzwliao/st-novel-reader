@@ -13,6 +13,7 @@ import {
   CHAPTER_MARKER,
   LEGACY_COMMENT_REGEX,
   computeContentHash,
+  stripInlineIllustrationBlocks,
   stripLegacyCommentMarker,
 } from './chapter-parser.js';
 import {
@@ -53,9 +54,11 @@ export function extractChaptersFromChat(ctx = getSTContext()) {
     const extra = msg.extra?.[EXTRA_KEY];
 
     if (extra?.marker === CHAPTER_MARKER) {
-      const displayContent = extra.legacyMarkerPrepended
-        ? stripLegacyCommentMarker(msg.mes)
-        : msg.mes;
+      const displayContent = stripInlineIllustrationBlocks(
+        extra.legacyMarkerPrepended
+          ? stripLegacyCommentMarker(msg.mes)
+          : msg.mes,
+      );
       const computedHash = computeContentHash(displayContent);
       chapters.push({
         messageIndex,
@@ -77,9 +80,11 @@ export function extractChaptersFromChat(ctx = getSTContext()) {
 
     // Recovery tier 2: check chat_metadata recoveryIndex (handles stripped message.extra)
     if (!msg.is_user && recoveryList.length > 0) {
-      const rawStripped = LEGACY_COMMENT_REGEX.test(msg.mes)
-        ? stripLegacyCommentMarker(msg.mes)
-        : msg.mes;
+      const rawStripped = stripInlineIllustrationBlocks(
+        LEGACY_COMMENT_REGEX.test(msg.mes)
+          ? stripLegacyCommentMarker(msg.mes)
+          : msg.mes,
+      );
       const hash = computeContentHash(rawStripped);
       let recovered = recoveryByHash.get(hash);
 
@@ -114,7 +119,7 @@ export function extractChaptersFromChat(ctx = getSTContext()) {
 
     // Recovery tier 3: legacy comment marker fallback
     if (!msg.is_user && LEGACY_COMMENT_REGEX.test(msg.mes)) {
-      const stripped = stripLegacyCommentMarker(msg.mes);
+      const stripped = stripInlineIllustrationBlocks(stripLegacyCommentMarker(msg.mes));
       const firstLine = stripped.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() || '';
       chapters.push({
         messageIndex,
