@@ -93,6 +93,10 @@ async function ensureReaderDom() {
   document.body.appendChild(rootEl);
 
   bindReaderEvents(rootEl);
+  if (window.innerWidth <= 820) {
+    const toc = rootEl.querySelector('#stnr-toc-drawer');
+    if (toc) toc.hidden = true;
+  }
   return rootEl;
 }
 
@@ -104,8 +108,9 @@ function mountFloatingEntry() {
   btn.id = 'stnr-floating-entry';
   btn.type = 'button';
   btn.className = 'stnr-floating-entry';
-  btn.textContent = '阅读器';
   btn.title = '打开 ST Novel Reader 小说阅读器';
+  btn.innerHTML =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg><span>阅读器</span>';
   btn.hidden = settings.reader.showEntryButton === false;
   btn.addEventListener('click', () => openReader());
   document.body.appendChild(btn);
@@ -196,13 +201,17 @@ export function showChapter(index, { scrollTop = 0, scrollRatio = null } = {}) {
   rootEl.querySelector('#stnr-chapter-nav').hidden = false;
 
   rootEl.querySelector('#stnr-chapter-title').textContent = chapter.title;
+  const sourceLabel =
+    chapter.recoveredFrom === 'extra'
+      ? 'message.extra'
+      : chapter.recoveredFrom === 'recoveryIndex'
+        ? '恢复索引'
+        : '兼容标记';
   rootEl.querySelector('#stnr-chapter-meta').textContent =
-    `第 ${clamped + 1} / ${state.chapters.length} 章 · ${chapter.charCount.toLocaleString()} 字` +
-    (chapter.recoveredFrom !== 'extra' ? ' · 已从恢复索引识别' : '') +
-    (chapter.integrityOk ? '' : ' · 校验差异提示');
+    `第 ${clamped + 1} / ${state.chapters.length} 章 · ${chapter.charCount.toLocaleString()} 字 · 来源：${sourceLabel} · ${chapter.integrityOk ? '完整性一致' : '校验差异提示'}`;
 
   rootEl.querySelector('#stnr-current-chapter-indicator').textContent =
-    `第 ${clamped + 1} / ${state.chapters.length} 章`;
+    `第 ${clamped + 1} / ${state.chapters.length} 章 · 0%`;
 
   renderChapterTextSafely(rootEl.querySelector('#stnr-chapter-content'), chapter.content);
 
@@ -238,6 +247,8 @@ export function showChapter(index, { scrollTop = 0, scrollRatio = null } = {}) {
 
 function renderToc() {
   const listEl = rootEl.querySelector('#stnr-toc-list');
+  const headerTitle = rootEl.querySelector('#stnr-toc-header-title');
+  if (headerTitle) headerTitle.textContent = `章节目录（${state.chapters.length}）`;
   if (!listEl) return;
   listEl.textContent = '';
 
@@ -251,8 +262,17 @@ function renderToc() {
     btn.className = 'stnr-toc-item';
     if (idx === state.currentIndex) btn.classList.add('is-active');
     if (chapter.chapterType === 'volume') btn.classList.add('is-volume');
-    btn.textContent = `${idx + 1}. ${chapter.title}`;
     btn.title = chapter.title;
+
+    const label = document.createElement('span');
+    label.className = 'stnr-toc-item-label';
+    label.textContent = `${String(idx + 1).padStart(2, '0')}. ${chapter.title}`;
+
+    const count = document.createElement('span');
+    count.className = 'stnr-toc-item-count';
+    count.textContent = `${chapter.charCount.toLocaleString()}`;
+
+    btn.append(label, count);
     btn.addEventListener('click', () => {
       showChapter(idx);
       if (window.innerWidth <= 820) {
@@ -271,7 +291,11 @@ function updateProgressBar() {
   const ratio = maxScroll > 0 ? Math.min(1, viewport.scrollTop / maxScroll) : 1;
   const pct = Math.round(ratio * 100);
   rootEl.querySelector('#stnr-progress-fill').style.width = `${pct}%`;
-  rootEl.querySelector('#stnr-progress-text').textContent = `${pct}%`;
+  rootEl.querySelector('#stnr-progress-text').textContent = `阅读进度 ${pct}%`;
+  if (state.chapters.length > 0) {
+    rootEl.querySelector('#stnr-current-chapter-indicator').textContent =
+      `第 ${state.currentIndex + 1} / ${state.chapters.length} 章 · ${pct}%`;
+  }
   return ratio;
 }
 
@@ -281,6 +305,13 @@ function updateProgressBar() {
 
 function openRightPane(paneName) {
   const drawer = rootEl.querySelector('#stnr-right-drawer');
+  const toggleBtnMap = {
+    settings: '#stnr-btn-toggle-settings',
+    bookmarks: '#stnr-btn-open-bookmarks',
+    illustrate: '#stnr-btn-open-illustrate',
+  };
+  Object.values(toggleBtnMap).forEach((sel) => rootEl.querySelector(sel)?.classList.remove('is-active'));
+
   if (state.activeRightPane === paneName && !drawer.hidden) {
     drawer.hidden = true;
     state.activeRightPane = null;
@@ -289,11 +320,12 @@ function openRightPane(paneName) {
 
   state.activeRightPane = paneName;
   drawer.hidden = false;
+  if (toggleBtnMap[paneName]) rootEl.querySelector(toggleBtnMap[paneName])?.classList.add('is-active');
 
   const titles = {
-    settings: '阅读设置',
-    bookmarks: '书签列表',
-    illustrate: '章节配图',
+    settings: '阅读排版设置',
+    bookmarks: '书签管理',
+    illustrate: '章节配图（柏宝绘）',
   };
   rootEl.querySelector('#stnr-right-title').textContent = titles[paneName] || '面板';
   rootEl.querySelector('#stnr-pane-settings').hidden = paneName !== 'settings';
@@ -350,10 +382,12 @@ async function handleAddBookmark() {
 
 function renderBookmarksPane() {
   const listEl = rootEl.querySelector('#stnr-bookmark-list');
+  const countLabel = rootEl.querySelector('#stnr-bookmark-count-label');
+  const bookmarks = listBookmarks();
+  if (countLabel) countLabel.textContent = `列表(${bookmarks.length})`;
   if (!listEl) return;
   listEl.textContent = '';
 
-  const bookmarks = listBookmarks();
   if (bookmarks.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'stnr-integration-status';
@@ -366,7 +400,8 @@ function renderBookmarksPane() {
     const card = document.createElement('div');
     card.className = 'stnr-bookmark-item';
 
-    const title = document.createElement('div');
+    const title = document.createElement('button');
+    title.type = 'button';
     title.className = 'stnr-bookmark-title';
     title.textContent = bm.chapterTitle || `第 ${(bm.chapterIndex ?? 0) + 1} 章`;
     title.addEventListener('click', () => {
@@ -379,12 +414,12 @@ function renderBookmarksPane() {
 
     const excerpt = document.createElement('div');
     excerpt.className = 'stnr-bookmark-excerpt';
-    excerpt.textContent = bm.excerpt || '（无摘录）';
+    excerpt.textContent = bm.excerpt || '（无正文摘录）';
 
     const meta = document.createElement('div');
     meta.className = 'stnr-bookmark-meta';
     const pct = document.createElement('span');
-    pct.textContent = `${Math.round((bm.scrollRatio || 0) * 100)}%`;
+    pct.textContent = `位置 ${Math.round((bm.scrollRatio || 0) * 100)}%`;
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'stnr-text-btn';

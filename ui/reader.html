@@ -1,20 +1,42 @@
 <div id="stnr-root" class="stnr-root" hidden role="dialog" aria-modal="true" aria-label="ST Novel Reader 小说阅读器">
   <div class="stnr-shell">
-    <!-- Top minimal bar -->
+    <!-- Top minimal archival bar -->
     <header class="stnr-topbar">
       <div class="stnr-topbar-left">
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-toggle-toc" title="章节目录" aria-label="章节目录">目录</button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-toggle-toc" title="章节目录" aria-label="章节目录">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          <span>目录</span>
+        </button>
         <span class="stnr-book-title" id="stnr-book-title">未加载书籍</span>
       </div>
-      <div class="stnr-topbar-center" id="stnr-current-chapter-indicator">第 0 / 0 章</div>
+
+      <div class="stnr-topbar-center" id="stnr-current-chapter-indicator">第 0 / 0 章 · 0%</div>
+
       <div class="stnr-topbar-right">
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-import" title="导入 TXT 小说">导入</button>
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-add-bookmark" title="添加书签">书签</button>
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-open-bookmarks" title="书签列表">列表</button>
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-open-illustrate" title="章节配图（柏宝绘）">配图</button>
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-toggle-settings" title="阅读设置">设置</button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-import" title="导入 TXT 小说">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span class="stnr-hide-sm">导入</span>
+        </button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-add-bookmark" title="在当前位置添加书签">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+          <span class="stnr-hide-sm">书签</span>
+        </button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-open-bookmarks" title="书签列表">
+          <span id="stnr-bookmark-count-label">列表(0)</span>
+        </button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-open-illustrate" title="章节配图（柏宝绘）">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          <span class="stnr-hide-sm">配图</span>
+        </button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-toggle-settings" title="阅读设置">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          <span class="stnr-hide-sm">设置</span>
+        </button>
         <div id="stnr-ext-actions" class="stnr-ext-actions"></div>
-        <button type="button" class="stnr-icon-btn stnr-btn-close" id="stnr-btn-close" title="关闭阅读器">关闭</button>
+        <button type="button" class="stnr-icon-btn stnr-btn-close" id="stnr-btn-close" title="退出阅读器">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          <span class="stnr-hide-sm">退出</span>
+        </button>
       </div>
     </header>
 
@@ -23,17 +45,17 @@
       <!-- Left TOC Drawer -->
       <aside class="stnr-sidebar stnr-sidebar-left" id="stnr-toc-drawer" aria-label="章节目录">
         <div class="stnr-sidebar-header">
-          <h2 class="stnr-sidebar-title">章节目录</h2>
+          <h2 class="stnr-sidebar-title" id="stnr-toc-header-title">章节目录（0）</h2>
           <button type="button" class="stnr-text-btn" id="stnr-btn-close-toc">收起</button>
         </div>
-        <div class="stnr-toc-search-wrap">
-          <input type="search" id="stnr-toc-search" class="stnr-input" placeholder="筛选章节标题…" />
+        <div class="stnr-toc-controls">
+          <input type="search" id="stnr-toc-search" class="stnr-input" placeholder="搜索章节标题…" />
+          <div class="stnr-toc-jump">
+            <input type="number" id="stnr-jump-input" class="stnr-input" min="1" placeholder="序号" />
+            <button type="button" class="stnr-btn" id="stnr-btn-jump">跳转</button>
+          </div>
         </div>
-        <div class="stnr-toc-jump">
-          <input type="number" id="stnr-jump-input" class="stnr-input" min="1" placeholder="章节序号" />
-          <button type="button" class="stnr-btn" id="stnr-btn-jump">跳转</button>
-        </div>
-        <div class="stnr-toc-list" id="stnr-toc-list"></div>
+        <nav class="stnr-toc-list" id="stnr-toc-list" aria-label="章节列表"></nav>
       </aside>
 
       <!-- Center Reading Canvas -->
@@ -50,18 +72,27 @@
           <!-- Verbatim chapter body rendered with textContent only -->
           <div class="stnr-content" id="stnr-chapter-content"></div>
 
-          <!-- Empty state -->
+          <!-- Editorial Empty state -->
           <div class="stnr-empty-state" id="stnr-empty-state" hidden>
-            <h2>当前聊天记录中暂无小说章节</h2>
-            <p>一本书对应一个专门的 SillyTavern 角色聊天。点击下方按钮导入本地 TXT 文件，阅读器会自动识别章节并将正文完整写入聊天记录。</p>
-            <button type="button" class="stnr-btn stnr-btn-primary" id="stnr-btn-empty-import">导入本地 TXT 小说</button>
+            <div class="stnr-empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            </div>
+            <h2 class="stnr-empty-title">当前角色聊天中暂无小说章节</h2>
+            <p class="stnr-empty-desc">一本书对应一个专门的 SillyTavern 角色聊天。点击下方按钮导入本地 TXT 文件，阅读器会自动识别章节并将原文完整写入聊天记录，不混入任何元数据。</p>
+            <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-lg" id="stnr-btn-empty-import">导入本地 TXT 小说</button>
           </div>
 
           <!-- Bottom chapter navigation -->
           <footer class="stnr-chapter-nav" id="stnr-chapter-nav">
-            <button type="button" class="stnr-btn" id="stnr-btn-prev">上一章</button>
-            <span class="stnr-progress-text" id="stnr-progress-text">0%</span>
-            <button type="button" class="stnr-btn" id="stnr-btn-next">下一章</button>
+            <button type="button" class="stnr-btn stnr-nav-btn" id="stnr-btn-prev">
+              <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+              <span>上一章</span>
+            </button>
+            <span class="stnr-progress-text" id="stnr-progress-text">阅读进度 0%</span>
+            <button type="button" class="stnr-btn stnr-nav-btn" id="stnr-btn-next">
+              <span>下一章</span>
+              <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
           </footer>
         </article>
       </main>
@@ -69,27 +100,27 @@
       <!-- Right Drawer (Settings / Bookmarks / Illustrations) -->
       <aside class="stnr-sidebar stnr-sidebar-right" id="stnr-right-drawer" hidden aria-label="侧边面板">
         <div class="stnr-sidebar-header">
-          <h2 class="stnr-sidebar-title" id="stnr-right-title">阅读设置</h2>
+          <h2 class="stnr-sidebar-title" id="stnr-right-title">阅读排版设置</h2>
           <button type="button" class="stnr-text-btn" id="stnr-btn-close-right">收起</button>
         </div>
 
         <!-- Settings pane -->
         <div class="stnr-drawer-body" id="stnr-pane-settings">
           <div class="stnr-field">
-            <label>阅读主题</label>
+            <label>主题（含日间 / 夜间）</label>
             <div class="stnr-theme-grid" id="stnr-theme-buttons">
-              <button type="button" class="stnr-theme-chip" data-theme="paper">暖纸</button>
-              <button type="button" class="stnr-theme-chip" data-theme="light">纯白</button>
-              <button type="button" class="stnr-theme-chip" data-theme="sepia">羊皮</button>
-              <button type="button" class="stnr-theme-chip" data-theme="sage">护眼</button>
-              <button type="button" class="stnr-theme-chip" data-theme="night">夜间</button>
+              <button type="button" class="stnr-theme-chip" data-theme="paper" style="background:#f6f2ea;color:#24201b;border-color:#dfd6c5">暖纸</button>
+              <button type="button" class="stnr-theme-chip" data-theme="light" style="background:#ffffff;color:#1c1917;border-color:#e5e5e4">纯白</button>
+              <button type="button" class="stnr-theme-chip" data-theme="sepia" style="background:#efe4cc;color:#3b2f21;border-color:#d5c4a1">羊皮</button>
+              <button type="button" class="stnr-theme-chip" data-theme="sage" style="background:#e6efe5;color:#1f2d21;border-color:#c7d8c5">护眼</button>
+              <button type="button" class="stnr-theme-chip" data-theme="night" style="background:#151619;color:#d8d5cf;border-color:#2e3138">夜间</button>
             </div>
           </div>
 
           <div class="stnr-field">
             <label for="stnr-set-font">字体</label>
             <select id="stnr-set-font" class="stnr-input">
-              <option value="serif-cn">宋体 / 衬线（推荐阅读）</option>
+              <option value="serif-cn">宋体 / 衬线（推荐长文）</option>
               <option value="sans-cn">黑体 / 无衬线</option>
               <option value="system">系统默认字体</option>
               <option value="mono">等宽字体</option>
@@ -97,49 +128,49 @@
           </div>
 
           <div class="stnr-field">
-            <label for="stnr-set-font-size">字号 <span id="stnr-val-font-size">18px</span></label>
-            <input type="range" id="stnr-set-font-size" min="14" max="30" step="1" />
+            <label for="stnr-set-font-size"><span>字号</span><span class="stnr-num" id="stnr-val-font-size">18px</span></label>
+            <input type="range" class="stnr-range" id="stnr-set-font-size" min="14" max="30" step="1" />
           </div>
 
           <div class="stnr-field">
-            <label for="stnr-set-line-height">行间距 <span id="stnr-val-line-height">1.9</span></label>
-            <input type="range" id="stnr-set-line-height" min="1.3" max="2.6" step="0.1" />
+            <label for="stnr-set-line-height"><span>行间距</span><span class="stnr-num" id="stnr-val-line-height">1.9</span></label>
+            <input type="range" class="stnr-range" id="stnr-set-line-height" min="1.3" max="2.6" step="0.1" />
           </div>
 
           <div class="stnr-field">
-            <label for="stnr-set-para-gap">段落间距 <span id="stnr-val-para-gap">16px</span></label>
-            <input type="range" id="stnr-set-para-gap" min="4" max="36" step="2" />
+            <label for="stnr-set-para-gap"><span>段落间距</span><span class="stnr-num" id="stnr-val-para-gap">16px</span></label>
+            <input type="range" class="stnr-range" id="stnr-set-para-gap" min="4" max="36" step="2" />
           </div>
 
           <div class="stnr-field">
-            <label for="stnr-set-width">阅读宽度 <span id="stnr-val-width">740px</span></label>
-            <input type="range" id="stnr-set-width" min="520" max="1120" step="20" />
+            <label for="stnr-set-width"><span>阅读区域宽度</span><span class="stnr-num" id="stnr-val-width">740px</span></label>
+            <input type="range" class="stnr-range" id="stnr-set-width" min="520" max="1080" step="20" />
           </div>
 
-          <div class="stnr-field-row">
-            <label for="stnr-set-custom-colors">使用自定义背景/文字色</label>
-            <input type="checkbox" id="stnr-set-custom-colors" />
-          </div>
+          <label class="stnr-field-row" for="stnr-set-custom-colors">
+            <span>启用自定义背景与文字色</span>
+            <input type="checkbox" class="stnr-checkbox" id="stnr-set-custom-colors" />
+          </label>
 
           <div class="stnr-color-pair">
-            <label>背景色 <input type="color" id="stnr-set-bg" value="#f6f2ea" /></label>
-            <label>文字色 <input type="color" id="stnr-set-text" value="#24201b" /></label>
+            <label class="stnr-color-box"><span>背景</span><input type="color" id="stnr-set-bg" value="#f6f2ea" /></label>
+            <label class="stnr-color-box"><span>文字</span><input type="color" id="stnr-set-text" value="#24201b" /></label>
           </div>
 
-          <div class="stnr-field-row">
-            <label for="stnr-set-indent">段首缩进两字符</label>
-            <input type="checkbox" id="stnr-set-indent" />
-          </div>
+          <label class="stnr-field-row" for="stnr-set-indent">
+            <span>段首缩进两字符</span>
+            <input type="checkbox" class="stnr-checkbox" id="stnr-set-indent" />
+          </label>
 
-          <div class="stnr-field-row">
-            <label for="stnr-set-show-illustrate">正文显示章节配图</label>
-            <input type="checkbox" id="stnr-set-show-illustrate" />
-          </div>
+          <label class="stnr-field-row" for="stnr-set-show-illustrate">
+            <span>正文上方展示章节配图</span>
+            <input type="checkbox" class="stnr-checkbox" id="stnr-set-show-illustrate" />
+          </label>
         </div>
 
         <!-- Bookmarks pane -->
         <div class="stnr-drawer-body" id="stnr-pane-bookmarks" hidden>
-          <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-block" id="stnr-btn-pane-add-bm">在当前位置添加书签</button>
+          <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-block" id="stnr-btn-pane-add-bm">在当前阅读位置添加书签</button>
           <div class="stnr-bookmark-list" id="stnr-bookmark-list"></div>
         </div>
 
@@ -151,7 +182,7 @@
           </div>
           <div class="stnr-field">
             <label for="stnr-baibai-prompt">场景提示词</label>
-            <textarea id="stnr-baibai-prompt" class="stnr-input" rows="4" placeholder="可基于当前章节内容编写场景描述…"></textarea>
+            <textarea id="stnr-baibai-prompt" class="stnr-input stnr-textarea" rows="4" placeholder="可基于当前章节内容编写场景描述…"></textarea>
           </div>
           <div class="stnr-field">
             <label for="stnr-baibai-character">角色参考（可选）</label>
@@ -179,8 +210,12 @@
       </div>
       <div class="stnr-modal-body">
         <div class="stnr-import-controls">
-          <input type="file" id="stnr-import-file" accept=".txt,text/plain" />
-          <select id="stnr-import-encoding" class="stnr-input">
+          <label class="stnr-file-label">
+            <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <span>选择本地 .txt 文件</span>
+            <input type="file" id="stnr-import-file" accept=".txt,text/plain" />
+          </label>
+          <select id="stnr-import-encoding" class="stnr-input stnr-encoding-select">
             <option value="auto">编码：自动检测</option>
             <option value="utf-8">UTF-8</option>
             <option value="gb18030">GB18030</option>
@@ -207,7 +242,7 @@
           <input type="text" id="stnr-split-new-title" class="stnr-input" placeholder="拆分后的新章节标题（留空则自动推断）" />
           <textarea id="stnr-split-textarea" class="stnr-input stnr-split-textarea" rows="8" readonly></textarea>
           <div class="stnr-split-editor-foot">
-            <span id="stnr-split-offset-label">光标位置：0</span>
+            <span id="stnr-split-offset-label" class="stnr-num">光标位置：0</span>
             <button type="button" class="stnr-btn stnr-btn-primary" id="stnr-split-apply">在此处拆分章节</button>
           </div>
         </div>
@@ -219,8 +254,8 @@
       </div>
       <div class="stnr-modal-footer">
         <label class="stnr-checkbox-inline">
-          <input type="checkbox" id="stnr-import-skip-dups" checked />
-          跳过重复章节
+          <input type="checkbox" class="stnr-checkbox" id="stnr-import-skip-dups" checked />
+          <span>跳过重复章节</span>
         </label>
         <div class="stnr-modal-footer-actions">
           <button type="button" class="stnr-btn" id="stnr-import-cancel">取消</button>
