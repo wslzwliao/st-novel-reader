@@ -408,7 +408,9 @@
 }
 
 #stnr-root.is-menu-open .stnr-overlay-top,
-#stnr-root.is-menu-open .stnr-overlay-bottom {
+#stnr-root.is-menu-open .stnr-overlay-bottom,
+#stnr-root .stnr-overlay-top.is-open,
+#stnr-root .stnr-overlay-bottom.is-open {
   transform: translateY(0);
   opacity: 0.97;
   pointer-events: auto;
@@ -459,6 +461,19 @@
   padding: 10px 14px 6px;
 }
 
+#stnr-root .stnr-slider-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px 2px;
+  font-size: 11px;
+  color: var(--stnr-muted);
+}
+
+#stnr-root .stnr-slider-caption {
+  font-weight: 500;
+}
+
 #stnr-root .stnr-slider-row {
   display: flex;
   align-items: center;
@@ -468,16 +483,65 @@
 
 #stnr-root .stnr-progress-slider {
   flex: 1;
+  height: 28px;
   margin: 0;
   padding: 0;
-  accent-color: var(--stnr-accent);
+  appearance: none;
+  -webkit-appearance: none;
   background: transparent;
   border: none;
+  cursor: pointer;
+  touch-action: none;
+}
+
+#stnr-root .stnr-progress-slider::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--stnr-accent) 0%,
+    var(--stnr-accent) var(--stnr-slider-pct, 0%),
+    var(--stnr-border) var(--stnr-slider-pct, 0%),
+    var(--stnr-border) 100%
+  );
+}
+
+#stnr-root .stnr-progress-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -6.5px;
+  border-radius: 50%;
+  background: var(--stnr-accent);
+  border: 2px solid var(--stnr-surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+#stnr-root .stnr-progress-slider::-moz-range-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--stnr-border);
+}
+
+#stnr-root .stnr-progress-slider::-moz-range-progress {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--stnr-accent);
+}
+
+#stnr-root .stnr-progress-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--stnr-accent);
+  border: 2px solid var(--stnr-surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
 }
 
 #stnr-root .stnr-slider-label {
-  min-width: 48px;
-  text-align: center;
+  min-width: 56px;
+  text-align: right;
   font-size: 11px;
   color: var(--stnr-muted);
 }

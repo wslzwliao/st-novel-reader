@@ -51,16 +51,23 @@ import {
 import {
   applyReaderThemeVariables,
   extractChaptersFromChat,
+  flushPendingProgressSave,
   renderChapterTextSafely,
   scheduleProgressSave,
 } from './modules/reader.js';
 import {
   DEFAULT_STYLE_PRESETS,
+  deleteBookBackup,
   ensureBookMetadata,
   ensureExtensionSettings,
+  getBookBackup,
   getCurrentChatKey,
   getEventTypes,
+  getLegacyChatKey,
   getSTContext,
+  getSavedProgressFallback,
+  listBookBackups,
+  pickLatestProgress,
   removeBookFromRegistry,
   syncBookRegistry,
   updateReaderSettings,
@@ -83,6 +90,9 @@ const state = {
 
   chapters: [],
   currentIndex: 0,
+  activeBookKey: null,
+  activeBookMeta: null,
+  usingLocalBackup: false,
   tocFilter: '',
   activeDrawer: null, // 'toc' | 'settings' | 'gallery' | 'bookmarks' | null
 
@@ -180,6 +190,9 @@ function mountFloatingEntry() {
 /* -------------------------------------------------------------------------- */
 
 export async function openHub(tab = 'bookshelf') {
+  if (state.isOpen && state.view === 'reader' && state.chapters.length > 0) {
+    saveCurrentProgressNow(true);
+  }
   await ensureMounted();
   const ctx = getSTContext();
   const settings = ensureExtensionSettings(ctx);
@@ -201,7 +214,7 @@ export async function openHub(tab = 'bookshelf') {
   switchHubTab(state.hubTab);
 }
 
-export async function openReader() {
+export async function openReader(explicitLocalKey = null) {
   await ensureMounted();
   const ctx = getSTContext();
   const settings = ensureExtensionSettings(ctx);
@@ -218,13 +231,17 @@ export async function openReader() {
   setMenuVisible(false);
   closeDrawer();
 
-  await reloadBookAndRestore();
-  emit('reader:opened', { bookMeta: ensureBookMetadata(ctx), chapterCount: state.chapters.length });
+  await reloadBookAndRestore(explicitLocalKey);
+  emit('reader:opened', { bookMeta: state.activeBookMeta || ensureBookMetadata(ctx), chapterCount: state.chapters.length });
 }
 
 export function closeAll() {
   if (!rootEl) return;
+  if (state.isOpen && state.view === 'reader' && state.chapters.length > 0) {
+    saveCurrentProgressNow(true);
+  }
   hideSelectionBubble();
+  setMenuVisible(false);
   closeDrawer();
   closeSelectionModal();
   closeImportModal();
@@ -251,16 +268,46 @@ function switchHubTab(tab) {
   }
 }
 
-function renderBookshelf() {
+async function renderBookshelf() {
   const ctx = getSTContext();
   const settings = ensureExtensionSettings(ctx);
   const currentKey = getCurrentChatKey(ctx);
+  const legacyKey = getLegacyChatKey(ctx);
 
   // Ensure current chat appears if it contains chapters even if registry hasn't been written yet
   const currentChapters = extractChaptersFromChat(ctx);
   if (currentChapters.length > 0 && currentKey) {
     const meta = ensureBookMetadata(ctx);
-    syncBookRegistry(meta, currentChapters.length, ctx);
+    syncBookRegistry(meta, currentChapters.length, ctx, false, currentKey);
+  }
+
+  // Merge extensionSettings registry with IndexedDB backups so imported books never disappear
+  const mergedMap = new Map();
+  for (const [k, b] of Object.entries(settings.books || {})) {
+    if (!b || !k) continue;
+    mergedMap.set(k, { ...b, chatKey: k });
+  }
+  const backups = await listBookBackups();
+  for (const bk of backups) {
+    const key = bk.chatKey || bk.id;
+    if (!key) continue;
+    const prev = mergedMap.get(key) || {};
+    mergedMap.set(key, {
+      ...prev,
+      bookId: bk.bookId || prev.bookId || bk.bookMeta?.bookId,
+      chatKey: key,
+      characterId: bk.characterId ?? prev.characterId ?? null,
+      characterAvatar: bk.characterAvatar || prev.characterAvatar || '',
+      characterName: bk.characterName || prev.characterName || '',
+      chatId: bk.chatId || prev.chatId || null,
+      title: bk.title || prev.title || bk.bookMeta?.title || '未命名书籍',
+      author: bk.author || prev.author || bk.bookMeta?.author || '',
+      chapterCount: Math.max(Number(prev.chapterCount || 0), Array.isArray(bk.chapters) ? bk.chapters.length : 0),
+      isLocalOnly: Boolean(bk.isLocalOnly || prev.isLocalOnly),
+      hasLocalBackup: true,
+      progress: pickLatestProgress(prev.progress, bk.bookMeta?.progress, getSavedProgressFallback(key)) || prev.progress || {},
+      updatedAt: prev.updatedAt || bk.updatedAt || new Date().toISOString(),
+    });
   }
 
   const grid = rootEl.querySelector('#stnr-bookshelf-grid');
@@ -268,7 +315,7 @@ function renderBookshelf() {
   const countLabel = rootEl.querySelector('#stnr-bookshelf-count');
   grid.textContent = '';
 
-  const books = Object.values(settings.books || {}).sort((a, b) =>
+  const books = Array.from(mergedMap.values()).sort((a, b) =>
     String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')),
   );
   countLabel.textContent = `${books.length} 本`;
@@ -280,10 +327,17 @@ function renderBookshelf() {
   empty.hidden = true;
 
   for (const book of books) {
-    const isCurrent = book.chatKey === currentKey;
+    const isCurrent = book.chatKey === currentKey || (legacyKey && book.chatKey === legacyKey);
     const chCount = Math.max(0, Number(book.chapterCount || 0));
-    const curIdx = Math.max(0, Number(book.progress?.chapterIndex || 0));
-    const pct = chCount > 0 ? Math.min(100, Math.round(((curIdx + 1) / chCount) * 100)) : 0;
+    const latestProg = pickLatestProgress(book.progress, getSavedProgressFallback(book.chatKey), book.bookId ? getSavedProgressFallback(book.bookId) : null) || {};
+    const curIdx = Math.max(0, Number(latestProg.chapterIndex || 0));
+    const chPct = chCount > 0 ? Math.min(100, Math.round(((curIdx + 1) / chCount) * 100)) : 0;
+    const pageLabel =
+      typeof latestProg.pageIndex === 'number' && typeof latestProg.totalPages === 'number' && latestProg.totalPages > 0
+        ? ` · 第 ${latestProg.pageIndex + 1}/${latestProg.totalPages} 页`
+        : typeof latestProg.scrollRatio === 'number' && latestProg.scrollRatio > 0
+          ? ` · 本章 ${Math.round(latestProg.scrollRatio * 100)}%`
+          : '';
 
     const card = document.createElement('article');
     card.className = `stnr-book-card${isCurrent ? ' is-current' : ''}`;
@@ -299,13 +353,18 @@ function renderBookshelf() {
       badge.className = 'stnr-book-badge';
       badge.textContent = '当前聊天';
       head.appendChild(badge);
+    } else if (book.isLocalOnly) {
+      const badge = document.createElement('span');
+      badge.className = 'stnr-book-badge';
+      badge.textContent = '本地书架';
+      head.appendChild(badge);
     }
 
     const meta = document.createElement('div');
     meta.className = 'stnr-book-meta stnr-num';
     const lines = [];
     if (book.author) lines.push(`作者：${book.author}`);
-    lines.push(chCount > 0 ? `第 ${Math.min(curIdx + 1, chCount)} / ${chCount} 章（${pct}%）` : '暂无章节');
+    lines.push(chCount > 0 ? `第 ${Math.min(curIdx + 1, chCount)} / ${chCount} 章${pageLabel}` : '暂无章节');
     if (book.characterName) lines.push(`角色：${book.characterName}`);
     meta.textContent = lines.join(' · ');
 
@@ -313,7 +372,7 @@ function renderBookshelf() {
     bar.className = 'stnr-book-progress-bar';
     const fill = document.createElement('div');
     fill.className = 'stnr-book-progress-fill';
-    fill.style.width = `${pct}%`;
+    fill.style.width = `${chPct}%`;
     bar.appendChild(fill);
     meta.appendChild(bar);
 
@@ -330,10 +389,11 @@ function renderBookshelf() {
     rmBtn.type = 'button';
     rmBtn.className = 'stnr-text-btn';
     rmBtn.textContent = '移除记录';
-    rmBtn.addEventListener('click', () => {
+    rmBtn.addEventListener('click', async () => {
       removeBookFromRegistry(book.chatKey, getSTContext());
-      renderBookshelf();
-      showToast('已从书架移除（未删除聊天记录）');
+      await deleteBookBackup(book.chatKey);
+      await renderBookshelf();
+      showToast('已从书架移除（未删除酒馆聊天记录）');
     });
 
     actions.append(openBtn, rmBtn);
@@ -342,27 +402,85 @@ function renderBookshelf() {
   }
 }
 
+function findCharacterIndexForBook(book, ctx) {
+  const chars = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  if (book.characterAvatar) {
+    const idx = chars.findIndex((c) => c?.avatar === book.characterAvatar);
+    if (idx >= 0) return idx;
+  }
+  if (book.characterName) {
+    const idx = chars.findIndex((c) => c?.name === book.characterName);
+    if (idx >= 0) return idx;
+  }
+  if (book.characterId !== null && book.characterId !== undefined && chars[book.characterId]) {
+    return book.characterId;
+  }
+  return -1;
+}
+
 async function handleOpenBookFromShelf(book) {
   const ctx = getSTContext();
   const currentKey = getCurrentChatKey(ctx);
-  if (!book || book.chatKey === currentKey) {
+  const legacyKey = getLegacyChatKey(ctx);
+
+  if (!book) {
     await openReader();
     return;
   }
 
-  // Attempt automatic SillyTavern character switch when supported
-  if (ctx && typeof ctx.selectCharacterById === 'function' && book.characterId !== null && book.characterId !== undefined) {
+  // Standalone local-only book saved directly to IndexedDB
+  if (book.isLocalOnly || String(book.chatKey || '').startsWith('local:')) {
+    await openReader(book.chatKey);
+    return;
+  }
+
+  // Already on the matching SillyTavern chat
+  if (book.chatKey === currentKey || (legacyKey && book.chatKey === legacyKey)) {
+    const liveChapters = extractChaptersFromChat(ctx);
+    if (liveChapters.length > 0) {
+      await openReader();
+      return;
+    }
+    const backup = await getBookBackup(book.chatKey);
+    if (backup?.chapters?.length) {
+      showToast('已从本地备份恢复本书');
+      await openReader(book.chatKey);
+      return;
+    }
+    await openReader();
+    return;
+  }
+
+  // Attempt automatic SillyTavern character & chat switch, waiting for chat load
+  const targetCharIdx = findCharacterIndexForBook(book, ctx);
+  if (ctx && targetCharIdx >= 0 && typeof ctx.selectCharacterById === 'function') {
     try {
-      await ctx.selectCharacterById(book.characterId, { switchMenu: false });
+      await ctx.selectCharacterById(targetCharIdx, { switchMenu: false });
       if (book.chatId && typeof ctx.openCharacterChat === 'function') {
         await ctx.openCharacterChat(book.chatId);
       }
-      await new Promise((r) => setTimeout(r, 120));
-      await openReader();
-      return;
+      // Wait up to 2s for SillyTavern to populate ctx.chat
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const freshCtx = getSTContext();
+        const chs = extractChaptersFromChat(freshCtx);
+        if (chs.length > 0 && (getCurrentChatKey(freshCtx) === book.chatKey || getLegacyChatKey(freshCtx) === book.chatKey || !book.chatId)) {
+          await openReader();
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
     } catch {
-      // Fallback to guiding message below
+      // Fall through to IndexedDB backup below
     }
+  }
+
+  // Seamless fallback to IndexedDB backup so the novel is always readable
+  const backup = await getBookBackup(book.chatKey);
+  if (backup?.chapters?.length) {
+    showToast('已从本地书架备份打开本书');
+    await openReader(book.chatKey);
+    return;
   }
 
   const targetHint = book.characterName || book.title || '对应角色';
@@ -373,11 +491,101 @@ async function handleOpenBookFromShelf(book) {
 /* Book Loading & Seamless Scroll / Flicker-Free Slide Rendering              */
 /* -------------------------------------------------------------------------- */
 
-async function reloadBookAndRestore() {
+function getCurrentProgressPayload() {
+  const ch = state.chapters[state.currentIndex];
+  if (!ch) return null;
+  const settings = ensureExtensionSettings().reader;
+  if (settings.pageTurnMode === 'slide') {
+    const total = Math.max(1, state.totalPages);
+    const ratio = total > 1 ? state.pageIndex / (total - 1) : 0;
+    return {
+      chapterIndex: state.currentIndex,
+      chapterId: ch.chapterId,
+      pageIndex: state.pageIndex,
+      totalPages: total,
+      pageRatio: ratio,
+      scrollRatio: ratio,
+      scrollTop: 0,
+    };
+  }
+  const vp = rootEl?.querySelector('#stnr-scroll-viewport');
+  const sec = rootEl?.querySelector(`.stnr-scroll-chapter[data-chapter-index="${state.currentIndex}"]`);
+  let localTop = 0;
+  let localRatio = 0;
+  if (vp && sec) {
+    localTop = Math.max(0, vp.scrollTop - sec.offsetTop);
+    const localMax = Math.max(0, sec.offsetHeight - vp.clientHeight);
+    localRatio = localMax > 0 ? Math.min(1, localTop / localMax) : 0;
+  }
+  return {
+    chapterIndex: state.currentIndex,
+    chapterId: ch.chapterId,
+    scrollTop: Math.round(localTop),
+    scrollRatio: localRatio,
+    pageRatio: localRatio,
+  };
+}
+
+function saveCurrentProgressNow(immediate = false, explicitPatch = null) {
+  const patch = explicitPatch || getCurrentProgressPayload();
+  if (!patch) return;
+  const ctx = getSTContext();
+  const key = state.usingLocalBackup ? state.activeBookKey : state.activeBookKey || getCurrentChatKey(ctx);
+  scheduleProgressSave(patch, ctx, immediate, key, state.chapters.length);
+  if (state.activeBookMeta) {
+    state.activeBookMeta.progress = {
+      ...(state.activeBookMeta.progress || {}),
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+}
+
+async function reloadBookAndRestore(explicitBackupKey = null) {
   const ctx = getSTContext();
   const settings = ensureExtensionSettings(ctx);
-  const bookMeta = ensureBookMetadata(ctx);
-  state.chapters = extractChaptersFromChat(ctx);
+  const currentKey = getCurrentChatKey(ctx);
+  const legacyKey = getLegacyChatKey(ctx);
+
+  state.usingLocalBackup = false;
+  let bookMeta = ensureBookMetadata(ctx);
+  let chapters = [];
+  let activeKey = currentKey;
+
+  if (explicitBackupKey) {
+    const backup = await getBookBackup(explicitBackupKey);
+    if (backup?.chapters?.length) {
+      chapters = backup.chapters;
+      bookMeta = backup.bookMeta || {
+        ...bookMeta,
+        bookId: backup.bookId || bookMeta.bookId,
+        title: backup.title || bookMeta.title,
+        author: backup.author || '',
+        isLocalOnly: Boolean(backup.isLocalOnly),
+        progress: backup.bookMeta?.progress || {},
+      };
+      activeKey = explicitBackupKey;
+      state.usingLocalBackup = true;
+    }
+  }
+
+  if (!state.usingLocalBackup) {
+    chapters = extractChaptersFromChat(ctx);
+    // If current chat is empty, check if an IndexedDB backup matches this exact chat key
+    if (chapters.length === 0 && currentKey) {
+      const backup = (await getBookBackup(currentKey)) || (legacyKey ? await getBookBackup(legacyKey) : null);
+      if (backup?.chapters?.length) {
+        chapters = backup.chapters;
+        bookMeta = backup.bookMeta || bookMeta;
+        activeKey = backup.chatKey || backup.id || currentKey;
+        state.usingLocalBackup = true;
+      }
+    }
+  }
+
+  state.activeBookKey = activeKey;
+  state.activeBookMeta = bookMeta;
+  state.chapters = chapters;
   state.bookIllustrations = (await getAllBookIllustrations(ctx)).filter((i) => Boolean(i.dataUrl));
 
   rootEl.querySelector('#stnr-book-title').textContent = bookMeta.title || '未命名书籍';
@@ -397,6 +605,7 @@ async function reloadBookAndRestore() {
     rootEl.querySelector('#stnr-current-chapter-indicator').textContent = '0 / 0 章';
     rootEl.querySelector('#stnr-status-title').textContent = '';
     rootEl.querySelector('#stnr-status-progress').textContent = '';
+    updateStatusDisplay();
     return;
   }
 
@@ -404,21 +613,51 @@ async function reloadBookAndRestore() {
   let targetIdx = 0;
   let restoreScrollTop = 0;
   let restoreScrollRatio = null;
+  let restorePageIndex = null;
+  let restorePageRatio = null;
 
-  if (settings.reader.autoRestoreProgress && bookMeta.progress) {
-    if (bookMeta.progress.chapterId) {
-      const idx = state.chapters.findIndex((c) => c.chapterId === bookMeta.progress.chapterId);
+  const regBook = settings.books?.[activeKey] || (legacyKey ? settings.books?.[legacyKey] : null);
+  const latestProg = pickLatestProgress(
+    bookMeta.progress,
+    regBook?.progress,
+    getSavedProgressFallback(activeKey),
+    legacyKey ? getSavedProgressFallback(legacyKey) : null,
+    bookMeta.bookId ? getSavedProgressFallback(bookMeta.bookId) : null,
+  );
+
+  if (settings.reader.autoRestoreProgress && latestProg) {
+    if (latestProg.chapterId) {
+      const idx = state.chapters.findIndex((c) => c.chapterId === latestProg.chapterId);
       if (idx >= 0) targetIdx = idx;
-    } else if (typeof bookMeta.progress.chapterIndex === 'number') {
-      targetIdx = Math.max(0, Math.min(state.chapters.length - 1, bookMeta.progress.chapterIndex));
+    } else if (typeof latestProg.chapterIndex === 'number') {
+      targetIdx = Math.max(0, Math.min(state.chapters.length - 1, latestProg.chapterIndex));
     }
-    restoreScrollTop = Number(bookMeta.progress.scrollTop) || 0;
+    restoreScrollTop = Number(latestProg.scrollTop) || 0;
     restoreScrollRatio =
-      typeof bookMeta.progress.scrollRatio === 'number' ? bookMeta.progress.scrollRatio : null;
+      typeof latestProg.scrollRatio === 'number'
+        ? latestProg.scrollRatio
+        : typeof latestProg.pageRatio === 'number'
+          ? latestProg.pageRatio
+          : null;
+    restorePageIndex = typeof latestProg.pageIndex === 'number' ? latestProg.pageIndex : null;
+    restorePageRatio =
+      typeof latestProg.pageRatio === 'number'
+        ? latestProg.pageRatio
+        : typeof latestProg.scrollRatio === 'number'
+          ? latestProg.scrollRatio
+          : null;
   }
 
-  syncBookRegistry(bookMeta, state.chapters.length, ctx);
-  await showChapter(targetIdx, { scrollTop: restoreScrollTop, scrollRatio: restoreScrollRatio });
+  if (!state.usingLocalBackup) {
+    syncBookRegistry(bookMeta, state.chapters.length, ctx, false, activeKey);
+  }
+  await showChapter(targetIdx, {
+    scrollTop: restoreScrollTop,
+    scrollRatio: restoreScrollRatio,
+    targetPageIndex: restorePageIndex,
+    targetPageRatio: restorePageRatio,
+    skipInitialSave: true,
+  });
 }
 
 async function fetchChapterData(index) {
@@ -434,7 +673,10 @@ async function fetchChapterData(index) {
   };
 }
 
-async function showChapter(index, { scrollTop = 0, scrollRatio = null, paragraphIndex = null, goToEnd = false } = {}) {
+async function showChapter(
+  index,
+  { scrollTop = 0, scrollRatio = null, paragraphIndex = null, goToEnd = false, targetPageIndex = null, targetPageRatio = null, skipInitialSave = false } = {},
+) {
   if (!state.chapters.length) return;
   const clamped = Math.max(0, Math.min(state.chapters.length - 1, index));
   state.currentIndex = clamped;
@@ -451,24 +693,40 @@ async function showChapter(index, { scrollTop = 0, scrollRatio = null, paragraph
   rootEl.querySelector('#stnr-slide-viewport').hidden = !isSlide;
 
   if (isSlide) {
-    await renderSlideChapter(clamped, { paragraphIndex, goToEnd: goToEnd || state.pendingLastPage });
+    await renderSlideChapter(clamped, {
+      paragraphIndex,
+      goToEnd: goToEnd || state.pendingLastPage,
+      targetPageIndex,
+      targetPageRatio,
+    });
     state.pendingLastPage = false;
   } else {
     await renderScrollWindowAround(clamped, { scrollTop, scrollRatio, paragraphIndex });
   }
 
-  scheduleProgressSave(
-    {
-      chapterIndex: clamped,
-      chapterId: chapter.chapterId,
-      scrollTop: Math.max(0, scrollTop),
-      scrollRatio: scrollRatio ?? 0,
-    },
-    ctx,
-  );
+  if (!skipInitialSave) {
+    const patch = isSlide
+      ? {
+          chapterIndex: clamped,
+          chapterId: chapter.chapterId,
+          pageIndex: state.pageIndex,
+          totalPages: Math.max(1, state.totalPages),
+          pageRatio: state.totalPages > 1 ? state.pageIndex / (state.totalPages - 1) : 0,
+          scrollRatio: state.totalPages > 1 ? state.pageIndex / (state.totalPages - 1) : 0,
+          scrollTop: 0,
+        }
+      : {
+          chapterIndex: clamped,
+          chapterId: chapter.chapterId,
+          scrollTop: Math.max(0, scrollTop),
+          scrollRatio: scrollRatio ?? 0,
+          pageRatio: scrollRatio ?? 0,
+        };
+    saveCurrentProgressNow(false, patch);
+  }
 
   if (state.activeDrawer === 'toc') renderToc();
-  emit('chapter:changed', { chapter, index: clamped, bookMeta: ensureBookMetadata(ctx) });
+  emit('chapter:changed', { chapter, index: clamped, bookMeta: state.activeBookMeta || ensureBookMetadata(ctx) });
 }
 
 function updateChapterHeaderLabels() {
@@ -564,12 +822,13 @@ async function handleSeamlessScroll() {
   // Save reading progress relative to the active chapter
   const localTop = Math.max(0, vp.scrollTop - activeSection.offsetTop);
   const localMax = Math.max(0, activeSection.offsetHeight - vp.clientHeight);
-  const localRatio = localMax > 0 ? Math.min(1, localTop / localMax) : 1;
-  scheduleProgressSave({
+  const localRatio = localMax > 0 ? Math.min(1, localTop / localMax) : 0;
+  saveCurrentProgressNow(false, {
     chapterIndex: state.currentIndex,
     chapterId: state.chapters[state.currentIndex]?.chapterId,
     scrollTop: Math.round(localTop),
     scrollRatio: localRatio,
+    pageRatio: localRatio,
   });
   updateStatusDisplay();
 
@@ -634,7 +893,10 @@ async function handleSeamlessScroll() {
 /* Flicker-Free Slide Pagination (yuedu-aligned stride + fragment measure)    */
 /* -------------------------------------------------------------------------- */
 
-async function renderSlideChapter(index, { paragraphIndex = null, goToEnd = false } = {}) {
+async function renderSlideChapter(
+  index,
+  { paragraphIndex = null, goToEnd = false, targetPageIndex = null, targetPageRatio = null } = {},
+) {
   const cols = rootEl.querySelector('#stnr-slide-columns');
   const vp = rootEl.querySelector('#stnr-slide-viewport');
   const settings = ensureExtensionSettings().reader;
@@ -681,8 +943,12 @@ async function renderSlideChapter(index, { paragraphIndex = null, goToEnd = fals
       }
     } else if (goToEnd) {
       state.pageIndex = Math.max(0, state.totalPages - 1);
+    } else if (typeof targetPageIndex === 'number' && targetPageIndex >= 0) {
+      state.pageIndex = Math.max(0, Math.min(state.totalPages - 1, Math.round(targetPageIndex)));
+    } else if (typeof targetPageRatio === 'number' && targetPageRatio > 0) {
+      state.pageIndex = Math.max(0, Math.min(state.totalPages - 1, Math.round(targetPageRatio * Math.max(0, state.totalPages - 1))));
     } else {
-      state.pageIndex = Math.max(0, Math.min(state.totalPages - 1, state.pageIndex));
+      state.pageIndex = 0;
     }
 
     const stride = w + SLIDE_GAP;
@@ -748,10 +1014,11 @@ function recomputeSlidePagesKeepingAnchor() {
   });
 }
 
-function setSlidePage(idx) {
+function setSlidePage(idx, { immediateSave = false } = {}) {
   state.pageIndex = Math.max(0, Math.min(state.totalPages - 1, idx));
   applySlideOffset(0, false);
   updateStatusDisplay();
+  saveCurrentProgressNow(immediateSave);
 }
 
 function applySlideOffset(dx, dragging) {
@@ -1063,6 +1330,7 @@ function handleNativeSelectionChange() {
 
 function setMenuVisible(visible) {
   state.menuVisible = Boolean(visible);
+  rootEl?.classList.toggle('is-menu-open', state.menuVisible);
   const top = rootEl?.querySelector('#stnr-overlay-top');
   const bottom = rootEl?.querySelector('#stnr-overlay-bottom');
   if (top) {
@@ -1072,6 +1340,9 @@ function setMenuVisible(visible) {
   if (bottom) {
     bottom.classList.toggle('is-open', state.menuVisible);
     bottom.setAttribute('aria-hidden', String(!state.menuVisible));
+  }
+  if (state.menuVisible) {
+    updateStatusDisplay();
   }
 }
 
@@ -1083,6 +1354,10 @@ function updateStatusDisplay() {
   const statusProgress = rootEl.querySelector('#stnr-status-progress');
 
   if (!state.chapters.length) {
+    slider.min = '0';
+    slider.max = '100';
+    slider.value = '0';
+    slider.style.setProperty('--stnr-slider-pct', '0%');
     progressText.textContent = '0%';
     statusProgress.textContent = '';
     return;
@@ -1091,10 +1366,12 @@ function updateStatusDisplay() {
   if (isSlide) {
     const cur = state.pageIndex + 1;
     const total = Math.max(1, state.totalPages);
+    const pct = total > 1 ? Math.round(((cur - 1) / (total - 1)) * 100) : 100;
     slider.min = '1';
     slider.max = String(total);
     slider.value = String(cur);
-    progressText.textContent = `${cur}/${total}页`;
+    slider.style.setProperty('--stnr-slider-pct', `${pct}%`);
+    progressText.textContent = `第 ${cur}/${total} 页 · ${pct}%`;
     statusProgress.textContent = `${cur}/${total} · ${state.currentIndex + 1}/${state.chapters.length}章`;
   } else {
     const vp = rootEl.querySelector('#stnr-scroll-viewport');
@@ -1108,6 +1385,7 @@ function updateStatusDisplay() {
     slider.min = '0';
     slider.max = '100';
     slider.value = String(pct);
+    slider.style.setProperty('--stnr-slider-pct', `${pct}%`);
     progressText.textContent = `${pct}%`;
     statusProgress.textContent = `${pct}% · ${state.currentIndex + 1}/${state.chapters.length}章`;
   }
@@ -1787,6 +2065,9 @@ function bindEvents() {
 
   // Unified Settings controls (shared selectors across Hub & Reader drawer)
   const applySettingPatch = (patch, rerender = false) => {
+    const prevProgress = state.view === 'reader' && state.chapters[state.currentIndex]
+      ? getCurrentProgressPayload()
+      : null;
     const next = updateReaderSettings(patch);
     applyReaderThemeVariables(rootEl, next);
     syncAllSettingsControls(next);
@@ -1796,7 +2077,11 @@ function bindEvents() {
     }
     if (state.view === 'reader' && state.chapters[state.currentIndex]) {
       if (rerender) {
-        showChapter(state.currentIndex);
+        const keepRatio = prevProgress?.scrollRatio ?? prevProgress?.pageRatio ?? null;
+        showChapter(state.currentIndex, {
+          scrollRatio: keepRatio,
+          targetPageRatio: keepRatio,
+        });
       } else if (next.pageTurnMode === 'slide') {
         requestAnimationFrame(recomputeSlidePagesKeepingAnchor);
       }
@@ -2092,18 +2377,36 @@ function bindEvents() {
   el.querySelector('#stnr-btn-next').addEventListener('click', () => {
     if (state.currentIndex < state.chapters.length - 1) showChapter(state.currentIndex + 1);
   });
-  el.querySelector('#stnr-progress-slider').addEventListener('input', (e) => {
-    const val = Number(e.target.value);
+  const progressSlider = el.querySelector('#stnr-progress-slider');
+  const applyProgressSliderValue = (val, immediateSave) => {
     if (ensureExtensionSettings().reader.pageTurnMode === 'slide') {
-      setSlidePage(val - 1);
+      setSlidePage(val - 1, { immediateSave });
     } else {
       const sec = el.querySelector(`.stnr-scroll-chapter[data-chapter-index="${state.currentIndex}"]`);
       if (sec) {
         const localMax = Math.max(0, sec.offsetHeight - scrollVp.clientHeight);
-        scrollVp.scrollTop = sec.offsetTop + Math.round((val / 100) * localMax);
+        const targetLocalTop = Math.round((val / 100) * localMax);
+        state.scrollAdjustIgnore = true;
+        scrollVp.scrollTop = sec.offsetTop + targetLocalTop;
         updateStatusDisplay();
+        saveCurrentProgressNow(immediateSave, {
+          chapterIndex: state.currentIndex,
+          chapterId: state.chapters[state.currentIndex]?.chapterId,
+          scrollTop: targetLocalTop,
+          scrollRatio: Math.max(0, Math.min(1, val / 100)),
+          pageRatio: Math.max(0, Math.min(1, val / 100)),
+        });
+        setTimeout(() => {
+          state.scrollAdjustIgnore = false;
+        }, 80);
       }
     }
+  };
+  progressSlider.addEventListener('input', (e) => {
+    applyProgressSliderValue(Number(e.target.value), false);
+  });
+  progressSlider.addEventListener('change', (e) => {
+    applyProgressSliderValue(Number(e.target.value), true);
   });
 
   // TOC search & jump
@@ -2366,10 +2669,14 @@ function bindEvents() {
           progressFill.style.width = `${p.percent}%`;
         },
       );
-      showToast(`导入完成：写入 ${res.importedCount} 章，跳过 ${res.skippedCount} 章`);
+      showToast(
+        res.savedToLocalOnly
+          ? `已保存 ${res.importedCount} 章到本地书架`
+          : `导入完成：写入 ${res.importedCount} 章，跳过 ${res.skippedCount} 章`,
+      );
       closeImportModal();
       state.importSession = null;
-      await openReader();
+      await openReader(res.localKey || null);
     } catch (err) {
       errEl.textContent = err?.message || String(err);
       errEl.hidden = false;
@@ -2450,7 +2757,7 @@ function showToast(message) {
 /* -------------------------------------------------------------------------- */
 
 globalThis.STNovelReader = {
-  version: '1.2.0',
+  version: '1.2.1',
   openHub,
   open: openReader,
   close: closeAll,
@@ -2512,6 +2819,19 @@ function init() {
     if (events.MESSAGE_DELETED) ctx.eventSource.on(events.MESSAGE_DELETED, refresh);
     if (events.MESSAGE_EDITED) ctx.eventSource.on(events.MESSAGE_EDITED, refresh);
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && state.isOpen && state.view === 'reader' && state.chapters.length > 0) {
+      saveCurrentProgressNow(true);
+      flushPendingProgressSave();
+    }
+  });
+  window.addEventListener('beforeunload', () => {
+    if (state.isOpen && state.view === 'reader' && state.chapters.length > 0) {
+      saveCurrentProgressNow(true);
+      flushPendingProgressSave();
+    }
+  });
 }
 
 if (document.readyState === 'loading') {

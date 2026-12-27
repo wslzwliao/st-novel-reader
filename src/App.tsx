@@ -22,7 +22,7 @@ export function App() {
         <header className="mb-10 border-b border-[var(--paper-border)] pb-8">
           <div className="mb-4 flex items-center gap-2.5 text-[var(--paper-accent)]">
             <BookOpen className="h-5 w-5" />
-            <span className="font-code text-xs tracking-wide">SillyTavern Extension · v1.2.0</span>
+            <span className="font-code text-xs tracking-wide">SillyTavern Extension · v1.2.1</span>
           </div>
           <h1 className="font-editorial text-4xl font-semibold tracking-tight">ST Novel Reader</h1>
           <p className="mt-3 text-sm leading-relaxed text-[var(--paper-muted)]">

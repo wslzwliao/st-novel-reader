@@ -17,8 +17,10 @@ export const EXTRA_KEY = 'st_novel_reader';
 export const SCHEMA_VERSION = 1;
 
 const IDB_NAME = 'st-novel-reader-media';
-const IDB_VERSION = 1;
+const IDB_VERSION = 2;
 const IDB_STORE = 'assets';
+const IDB_BOOKS_STORE = 'books';
+const PROGRESS_MIRROR_KEY = 'stnr_progress_mirror_v1';
 
 export const DEFAULT_STYLE_PRESETS = [
   { id: 'light-novel', name: '轻小说插画', suffix: 'light novel illustration, delicate lineart, soft lighting, expressive characters, clean composition' },
@@ -107,9 +109,35 @@ export function getChatMetadataRoot(ctx) {
 }
 
 /**
+ * Return the active character's avatar filename when available (stable across list reorders).
+ */
+export function getCharacterAvatar(ctx = getSTContext()) {
+  if (!ctx) return '';
+  const ch = ctx.characters?.[ctx.characterId];
+  return ch?.avatar || '';
+}
+
+/**
  * Derive a stable storage key for the currently open book/chat.
+ * Uses character avatar filename when available so reloads/reorders do not break lookup.
  */
 export function getCurrentChatKey(ctx = getSTContext()) {
+  if (!ctx) return null;
+  const chatId =
+    (typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : null) ||
+    ctx.chatId ||
+    ctx.chat_file ||
+    null;
+  const avatar = getCharacterAvatar(ctx);
+  const charId = avatar || ctx.characterId || ctx.this_chid || ctx.name2 || 'unknown';
+  if (!chatId) return `char:${charId}:default`;
+  return `char:${charId}:chat:${chatId}`;
+}
+
+/**
+ * Return the legacy numeric-index chatKey so books saved in earlier versions still match.
+ */
+export function getLegacyChatKey(ctx = getSTContext()) {
   if (!ctx) return null;
   const chatId =
     (typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : null) ||
@@ -160,11 +188,13 @@ export function ensureExtensionSettings(ctx = getSTContext()) {
 }
 
 /**
- * Persist global extension settings using SillyTavern's debounced saver.
+ * Persist global extension settings using SillyTavern's saver.
  */
-export function saveExtensionSettings(ctx = getSTContext()) {
+export function saveExtensionSettings(ctx = getSTContext(), immediate = false) {
   if (!ctx) return;
-  if (typeof ctx.saveSettingsDebounced === 'function') {
+  if (immediate && typeof ctx.saveSettings === 'function') {
+    ctx.saveSettings();
+  } else if (typeof ctx.saveSettingsDebounced === 'function') {
     ctx.saveSettingsDebounced();
   } else if (typeof ctx.saveSettings === 'function') {
     ctx.saveSettings();
@@ -228,16 +258,85 @@ export function ensureBookMetadata(ctx = getSTContext()) {
   return metaRoot[EXTRA_KEY];
 }
 
+function readProgressMirrorMap() {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(PROGRESS_MIRROR_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function setSavedProgressFallback(key, progress) {
+  if (!key || !progress) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const map = readProgressMirrorMap();
+    map[key] = { ...progress };
+    localStorage.setItem(PROGRESS_MIRROR_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore quota / privacy mode errors
+  }
+}
+
+export function getSavedProgressFallback(key) {
+  if (!key) return null;
+  const map = readProgressMirrorMap();
+  return map[key] || null;
+}
+
+export function deleteSavedProgressFallback(key) {
+  if (!key) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const map = readProgressMirrorMap();
+    if (key in map) {
+      delete map[key];
+      localStorage.setItem(PROGRESS_MIRROR_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+/**
+ * Pick whichever progress snapshot has the most recent updatedAt timestamp.
+ */
+export function pickLatestProgress(...candidates) {
+  let best = null;
+  let bestTs = -1;
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== 'object') continue;
+    const hasMeaningful =
+      typeof cand.chapterIndex === 'number' ||
+      typeof cand.pageIndex === 'number' ||
+      typeof cand.scrollRatio === 'number' ||
+      typeof cand.pageRatio === 'number' ||
+      Boolean(cand.chapterId);
+    if (!hasMeaningful) continue;
+    const ts = cand.updatedAt ? Date.parse(cand.updatedAt) : 0;
+    const safeTs = Number.isFinite(ts) ? ts : 0;
+    if (!best || safeTs >= bestTs) {
+      best = cand;
+      bestTs = safeTs;
+    }
+  }
+  return best;
+}
+
 /**
  * Mirror lightweight book summary & progress into global extensionSettings
  * so progress survives even across chat switches and library listing.
  */
-export function syncBookRegistry(bookMeta, chapterCount, ctx = getSTContext()) {
+export function syncBookRegistry(bookMeta, chapterCount, ctx = getSTContext(), immediate = false, explicitKey = null) {
   const settings = ensureExtensionSettings(ctx);
-  const chatKey = getCurrentChatKey(ctx);
+  const chatKey = explicitKey || getCurrentChatKey(ctx);
   if (!chatKey || !bookMeta) return;
 
   const charId = ctx?.characterId ?? ctx?.this_chid ?? null;
+  const characterAvatar = getCharacterAvatar(ctx);
   const chatId =
     (typeof ctx?.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : null) ||
     ctx?.chatId ||
@@ -248,20 +347,26 @@ export function syncBookRegistry(bookMeta, chapterCount, ctx = getSTContext()) {
     ctx?.name2 ||
     '';
 
+  const existing = settings.books[chatKey] || {};
+  const mergedProgress = pickLatestProgress(existing.progress, bookMeta.progress) || { ...(bookMeta.progress || {}) };
+
   settings.books[chatKey] = {
+    ...existing,
     bookId: bookMeta.bookId,
     chatKey,
-    characterId: charId,
-    characterName: charName,
-    chatId,
-    title: bookMeta.title,
-    author: bookMeta.author || '',
-    chapterCount: Number(chapterCount || 0),
-    coverAssetId: bookMeta.coverAssetId || null,
-    progress: { ...(bookMeta.progress || {}) },
+    characterId: charId ?? existing.characterId ?? null,
+    characterAvatar: characterAvatar || existing.characterAvatar || '',
+    characterName: charName || existing.characterName || '',
+    chatId: chatId || existing.chatId || null,
+    title: bookMeta.title || existing.title || '未命名书籍',
+    author: bookMeta.author || existing.author || '',
+    chapterCount: Math.max(0, Number(chapterCount ?? existing.chapterCount ?? 0)),
+    coverAssetId: bookMeta.coverAssetId || existing.coverAssetId || null,
+    isLocalOnly: Boolean(bookMeta.isLocalOnly || existing.isLocalOnly),
+    progress: { ...mergedProgress },
     updatedAt: new Date().toISOString(),
   };
-  saveExtensionSettings(ctx);
+  saveExtensionSettings(ctx, immediate);
 }
 
 /**
@@ -269,43 +374,81 @@ export function syncBookRegistry(bookMeta, chapterCount, ctx = getSTContext()) {
  */
 export function removeBookFromRegistry(chatKey, ctx = getSTContext()) {
   if (!chatKey) return false;
+  deleteSavedProgressFallback(chatKey);
   const settings = ensureExtensionSettings(ctx);
   if (!settings.books || !(chatKey in settings.books)) return false;
   delete settings.books[chatKey];
-  saveExtensionSettings(ctx);
+  saveExtensionSettings(ctx, true);
   return true;
 }
 
 /**
- * Save active SillyTavern chat safely.
+ * Save active SillyTavern chat AND chat_metadata safely.
  */
 export async function saveCurrentChat(ctx = getSTContext()) {
   if (!ctx) throw new Error('SillyTavern 上下文不可用，无法保存聊天记录。');
   if (typeof ctx.saveChat === 'function') {
     await ctx.saveChat();
-    return;
-  }
-  if (typeof ctx.saveChatConditional === 'function') {
+  } else if (typeof ctx.saveChatConditional === 'function') {
     await ctx.saveChatConditional();
-    return;
+  } else {
+    throw new Error('当前 SillyTavern 版本未暴露 saveChat() 接口，请升级至 1.12.0 或更高版本。');
   }
-  throw new Error('当前 SillyTavern 版本未暴露 saveChat() 接口，请升级至 1.12.0 或更高版本。');
+  try {
+    if (typeof ctx.saveMetadata === 'function') {
+      await ctx.saveMetadata();
+    } else if (typeof ctx.saveMetadataDebounced === 'function') {
+      ctx.saveMetadataDebounced();
+    }
+  } catch {
+    // Non-fatal: saveChat may already bundle metadata on some ST versions
+  }
 }
 
 /**
  * Read/update reading progress without touching any message.mes text.
  */
-export function saveReadingProgress(progressPatch, ctx = getSTContext()) {
+export function saveReadingProgress(progressPatch, ctx = getSTContext(), immediate = false, explicitKey = null, fallbackChapterCount = null) {
+  const chatKey = explicitKey || getCurrentChatKey(ctx);
+  const settings = ensureExtensionSettings(ctx);
+  const isLocalKey = Boolean(explicitKey && String(explicitKey).startsWith('local:'));
+
+  const nowIso = new Date().toISOString();
+  if (isLocalKey) {
+    const existingEntry = settings.books?.[explicitKey] || {};
+    const nextProgress = {
+      ...(existingEntry.progress || {}),
+      ...progressPatch,
+      updatedAt: nowIso,
+    };
+    settings.books[explicitKey] = {
+      ...existingEntry,
+      chatKey: explicitKey,
+      isLocalOnly: true,
+      chapterCount: fallbackChapterCount ?? existingEntry.chapterCount ?? 0,
+      progress: nextProgress,
+      updatedAt: nowIso,
+    };
+    setSavedProgressFallback(explicitKey, nextProgress);
+    if (existingEntry.bookId) setSavedProgressFallback(existingEntry.bookId, nextProgress);
+    saveExtensionSettings(ctx, immediate);
+    return nextProgress;
+  }
+
   const bookMeta = ensureBookMetadata(ctx);
   bookMeta.progress = {
     ...(bookMeta.progress || {}),
     ...progressPatch,
-    updatedAt: new Date().toISOString(),
+    updatedAt: nowIso,
   };
-  bookMeta.updatedAt = bookMeta.progress.updatedAt;
+  bookMeta.updatedAt = nowIso;
 
-  // Mirror immediately to extensionSettings (debounced write to disk)
-  syncBookRegistry(bookMeta, bookMeta.recoveryIndex?.length || 0, ctx);
+  if (chatKey) setSavedProgressFallback(chatKey, bookMeta.progress);
+  if (bookMeta.bookId) setSavedProgressFallback(bookMeta.bookId, bookMeta.progress);
+
+  // Mirror immediately to extensionSettings
+  const count = fallbackChapterCount ?? bookMeta.recoveryIndex?.length ?? 0;
+  syncBookRegistry(bookMeta, count, ctx, immediate, chatKey);
   return bookMeta.progress;
 }
 
@@ -324,6 +467,7 @@ export function updateReaderSettings(patch, ctx = getSTContext()) {
 /* -------------------------------------------------------------------------- */
 
 const memoryAssetFallback = new Map();
+const memoryBookFallback = new Map();
 let dbPromise = null;
 
 function openMediaDB() {
@@ -338,6 +482,9 @@ function openMediaDB() {
         const db = req.result;
         if (!db.objectStoreNames.contains(IDB_STORE)) {
           db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(IDB_BOOKS_STORE)) {
+          db.createObjectStore(IDB_BOOKS_STORE, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -403,6 +550,97 @@ export async function deleteMediaAsset(id) {
     try {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       tx.objectStore(IDB_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* IndexedDB Bookshelf Backup Store (guarantees imported novels never vanish) */
+/* -------------------------------------------------------------------------- */
+
+export async function saveBookBackup(chatKey, payload) {
+  if (!chatKey || !payload) return { id: chatKey, persisted: false };
+  const record = {
+    id: chatKey,
+    ...payload,
+    updatedAt: payload.updatedAt || new Date().toISOString(),
+  };
+  memoryBookFallback.set(chatKey, record);
+
+  const db = await openMediaDB();
+  if (!db || !db.objectStoreNames.contains(IDB_BOOKS_STORE)) {
+    return { id: chatKey, persisted: false };
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_BOOKS_STORE, 'readwrite');
+      tx.objectStore(IDB_BOOKS_STORE).put(record);
+      tx.oncomplete = () => resolve({ id: chatKey, persisted: true });
+      tx.onerror = () => resolve({ id: chatKey, persisted: false });
+    } catch {
+      resolve({ id: chatKey, persisted: false });
+    }
+  });
+}
+
+export async function getBookBackup(chatKey) {
+  if (!chatKey) return null;
+  if (memoryBookFallback.has(chatKey)) return memoryBookFallback.get(chatKey);
+  const db = await openMediaDB();
+  if (!db || !db.objectStoreNames.contains(IDB_BOOKS_STORE)) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_BOOKS_STORE, 'readonly');
+      const req = tx.objectStore(IDB_BOOKS_STORE).get(chatKey);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function listBookBackups() {
+  const byId = new Map(memoryBookFallback);
+  const db = await openMediaDB();
+  if (!db || !db.objectStoreNames.contains(IDB_BOOKS_STORE)) {
+    return Array.from(byId.values());
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_BOOKS_STORE, 'readonly');
+      const store = tx.objectStore(IDB_BOOKS_STORE);
+      if (typeof store.getAll !== 'function') {
+        resolve(Array.from(byId.values()));
+        return;
+      }
+      const req = store.getAll();
+      req.onsuccess = () => {
+        for (const item of req.result || []) {
+          if (item?.id) byId.set(item.id, item);
+        }
+        resolve(Array.from(byId.values()));
+      };
+      req.onerror = () => resolve(Array.from(byId.values()));
+    } catch {
+      resolve(Array.from(byId.values()));
+    }
+  });
+}
+
+export async function deleteBookBackup(chatKey) {
+  if (!chatKey) return;
+  memoryBookFallback.delete(chatKey);
+  const db = await openMediaDB();
+  if (!db || !db.objectStoreNames.contains(IDB_BOOKS_STORE)) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_BOOKS_STORE, 'readwrite');
+      tx.objectStore(IDB_BOOKS_STORE).delete(chatKey);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {

@@ -7,7 +7,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "st-novel-reader contributors",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "homePage": "https://github.com/wslzwliao/st-novel-reader",
   "auto_update": true,
   "minimum_client_version": "1.12.0"

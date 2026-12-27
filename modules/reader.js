@@ -228,23 +228,45 @@ export function getVisibleExcerpt(contentContainerEl) {
  * Debounced reading progress persister (writes metadata to chat_metadata + extensionSettings).
  */
 let progressSaveTimer = null;
+let lastProgressFlushCtx = null;
+let lastProgressIsLocal = false;
 
-export function scheduleProgressSave(progressPatch, ctx = getSTContext(), immediate = false) {
-  saveReadingProgress(progressPatch, ctx);
+export function scheduleProgressSave(progressPatch, ctx = getSTContext(), immediate = false, explicitKey = null, chapterCount = null) {
+  const isLocal = Boolean(explicitKey && String(explicitKey).startsWith('local:'));
+  saveReadingProgress(progressPatch, ctx, immediate, explicitKey, chapterCount);
+  lastProgressFlushCtx = ctx;
+  lastProgressIsLocal = isLocal;
+
   if (progressSaveTimer) {
     clearTimeout(progressSaveTimer);
     progressSaveTimer = null;
   }
+  if (isLocal) return;
+
   const flush = async () => {
+    progressSaveTimer = null;
     try {
       await saveCurrentChat(ctx);
     } catch {
-      // Non-fatal while scrolling; extensionSettings mirror already holds progress
+      // Non-fatal while scrolling; extensionSettings & localStorage mirror already hold progress
     }
   };
   if (immediate) {
     flush();
   } else {
-    progressSaveTimer = setTimeout(flush, 1200);
+    progressSaveTimer = setTimeout(flush, 700);
+  }
+}
+
+export function flushPendingProgressSave(ctx = lastProgressFlushCtx || getSTContext()) {
+  if (progressSaveTimer) {
+    clearTimeout(progressSaveTimer);
+    progressSaveTimer = null;
+  }
+  if (lastProgressIsLocal || !ctx) return;
+  try {
+    saveCurrentChat(ctx).catch(() => {});
+  } catch {
+    // Non-fatal
   }
 }

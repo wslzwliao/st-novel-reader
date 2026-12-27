@@ -26,7 +26,10 @@ import {
   SCHEMA_VERSION,
   ensureBookMetadata,
   ensureExtensionSettings,
+  getCharacterAvatar,
+  getCurrentChatKey,
   getSTContext,
+  saveBookBackup,
   saveCurrentChat,
   syncBookRegistry,
 } from './storage.js';
@@ -179,9 +182,7 @@ export async function commitImportToChat(params, onProgress = () => {}, ctx = ge
   if (!ctx) {
     throw new Error('无法获取 SillyTavern 上下文（SillyTavern.getContext()）。');
   }
-  if (!Array.isArray(ctx.chat)) {
-    throw new Error('当前未打开有效的角色聊天记录。请先选择或创建一个专门用于本书的角色聊天。');
-  }
+  const hasActiveChat = Array.isArray(ctx.chat);
 
   const {
     chapters = [],
@@ -204,6 +205,81 @@ export async function commitImportToChat(params, onProgress = () => {}, ctx = ge
       ? params.writeLegacyMarker
       : Boolean(settings.reader.writeLegacyMarker);
   const suppressChatDom = Boolean(settings.reader.suppressChatDomDuringImport);
+
+  // Standalone IndexedDB import when no character chat is open in SillyTavern
+  if (!hasActiveChat) {
+    const importedAt = new Date().toISOString();
+    const cleanTitle = String(bookTitle || sourceFileName || '未命名书籍').trim();
+    const bookId = `book_local_${computeContentHash(`${cleanTitle}:${sourceHash || importedAt}`)}`;
+    const localKey = `local:${bookId}`;
+    const storedChapters = chapters.map((ch, idx) => ({
+      messageIndex: idx,
+      bookId,
+      chapterId: `ch_${idx}_${ch.contentHash.slice(0, 12)}`,
+      chapterIndex: idx,
+      title: ch.title || `第 ${idx + 1} 章`,
+      chapterType: ch.type || 'chapter',
+      content: ch.content,
+      rawMessageLength: ch.content.length,
+      charCount: ch.charCount || ch.content.length,
+      contentHash: ch.contentHash,
+      integrityOk: true,
+      importedAt,
+      recoveredFrom: 'localBackup',
+    }));
+    const bookMeta = {
+      schemaVersion: SCHEMA_VERSION,
+      marker: CHAPTER_MARKER,
+      bookId,
+      title: cleanTitle,
+      author: String(author || '').trim(),
+      sourceFileName,
+      sourceEncoding,
+      sourceHash,
+      coverAssetId: null,
+      isLocalOnly: true,
+      createdAt: importedAt,
+      updatedAt: importedAt,
+      progress: {
+        chapterIndex: 0,
+        chapterId: storedChapters[0]?.chapterId || null,
+        scrollTop: 0,
+        scrollRatio: 0,
+        pageIndex: 0,
+        pageRatio: 0,
+        updatedAt: importedAt,
+      },
+      bookmarks: [],
+      illustrations: {},
+      recoveryIndex: [],
+    };
+    onProgress({ current: chapters.length, total: chapters.length, percent: 90, stage: 'saving', title: '正在保存到本地书架…' });
+    await saveBookBackup(localKey, {
+      bookId,
+      chatKey: localKey,
+      title: bookMeta.title,
+      author: bookMeta.author,
+      characterId: null,
+      characterAvatar: '',
+      characterName: '',
+      chatId: null,
+      isLocalOnly: true,
+      bookMeta,
+      chapters: storedChapters,
+      updatedAt: importedAt,
+    });
+    syncBookRegistry(bookMeta, storedChapters.length, ctx, true, localKey);
+    onProgress({ current: storedChapters.length, total: storedChapters.length, percent: 100, stage: 'done', title: `已保存 ${storedChapters.length} 章到本地书架` });
+    emit('import:completed', { bookMeta, importedCount: storedChapters.length, skippedCount: 0, localKey });
+    return {
+      importedCount: storedChapters.length,
+      skippedCount: 0,
+      integrityVerified: true,
+      bookMeta,
+      localKey,
+      savedToLocalOnly: true,
+    };
+  }
 
   const dupInfo = detectDuplicateImport(chapters, sourceHash, ctx);
   if (dupInfo.hasDuplicates && !skipDuplicates && !allowDuplicateConfirm) {
@@ -366,7 +442,58 @@ export async function commitImportToChat(params, onProgress = () => {}, ctx = ge
     });
 
     await saveCurrentChat(ctx);
-    syncBookRegistry(bookMeta, bookMeta.recoveryIndex.length, ctx);
+    const chatKey = getCurrentChatKey(ctx);
+    syncBookRegistry(bookMeta, bookMeta.recoveryIndex.length, ctx, true, chatKey);
+
+    // Mirror full chapter list into IndexedDB so the book always stays in the bookshelf
+    // even across page refreshes, character reorders, or chat switches.
+    try {
+      const backupChapters = [];
+      for (let mIdx = 0; mIdx < ctx.chat.length; mIdx++) {
+        const msg = ctx.chat[mIdx];
+        const extra = msg?.extra?.[EXTRA_KEY];
+        if (extra?.marker === CHAPTER_MARKER) {
+          backupChapters.push({
+            messageIndex: mIdx,
+            bookId: extra.bookId || bookMeta.bookId,
+            chapterId: extra.chapterId || `ch_msg_${mIdx}`,
+            chapterIndex: typeof extra.chapterIndex === 'number' ? extra.chapterIndex : backupChapters.length,
+            title: extra.title || `第 ${backupChapters.length + 1} 章`,
+            chapterType: extra.chapterType || 'chapter',
+            content: typeof msg.mes === 'string' ? msg.mes : '',
+            rawMessageLength: typeof msg.mes === 'string' ? msg.mes.length : 0,
+            charCount: extra.charCount || (typeof msg.mes === 'string' ? msg.mes.length : 0),
+            contentHash: extra.contentHash || '',
+            integrityOk: true,
+            importedAt: extra.importedAt || importedAt,
+            recoveredFrom: 'chatBackup',
+          });
+        }
+      }
+      backupChapters.sort((a, b) => a.chapterIndex - b.chapterIndex);
+      if (chatKey && backupChapters.length > 0) {
+        await saveBookBackup(chatKey, {
+          bookId: bookMeta.bookId,
+          chatKey,
+          title: bookMeta.title,
+          author: bookMeta.author || '',
+          characterId: ctx.characterId ?? ctx.this_chid ?? null,
+          characterAvatar: getCharacterAvatar(ctx),
+          characterName,
+          chatId:
+            (typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : null) ||
+            ctx.chatId ||
+            ctx.chat_file ||
+            null,
+          isLocalOnly: false,
+          bookMeta: JSON.parse(JSON.stringify(bookMeta)),
+          chapters: backupChapters,
+          updatedAt: importedAt,
+        });
+      }
+    } catch {
+      // Non-fatal: SillyTavern chat remains the primary store
+    }
 
     onProgress({
       current: total,
@@ -380,6 +507,7 @@ export async function commitImportToChat(params, onProgress = () => {}, ctx = ge
       bookMeta,
       importedCount: total,
       skippedCount: chapters.length - total,
+      chatKey,
     });
 
     return {
