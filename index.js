@@ -51,6 +51,7 @@ import {
 import {
   DEFAULT_NOVELAI_V5_SPEC,
   DEFAULT_NOVELAI_V5_THINKING,
+  DEFAULT_SIMPLE_PROMPT_TEMPLATE,
   buildEditablePromptOutput,
   formatPromptForSlashFallback,
   generateTagPlanFromProse,
@@ -2145,9 +2146,16 @@ async function refreshHubProvidersUI() {
   bindVal('#stnr-hub-prefetch-chapter-count', String(reader.autoPrefetchNextChapterCount || 2));
   bindVal('#stnr-hub-prefetch-page-interval', String(reader.autoPrefetchPageInterval || 5));
   bindVal('#stnr-hub-prefetch-page-count', String(reader.autoPrefetchPageCount || 1));
+  const promptMode = reader.promptMode === 'v5' ? 'v5' : 'simple';
+  bindVal('#stnr-hub-prompt-mode', promptMode);
+  bindVal('#stnr-hub-prompt-simple', reader.promptSimpleText || DEFAULT_SIMPLE_PROMPT_TEMPLATE);
   bindVal('#stnr-hub-prompt-spec', reader.promptSpecText || DEFAULT_NOVELAI_V5_SPEC);
   bindVal('#stnr-hub-prompt-thinking', reader.promptThinkingText || DEFAULT_NOVELAI_V5_THINKING);
   bindVal('#stnr-hub-prompt-jailbreak', reader.promptJailbreakText || '');
+  const simpleWrap = rootEl.querySelector('#stnr-hub-simple-wrap');
+  const v5Wrap = rootEl.querySelector('#stnr-hub-v5-wrap');
+  if (simpleWrap) simpleWrap.hidden = promptMode !== 'simple';
+  if (v5Wrap) v5Wrap.hidden = promptMode !== 'v5';
 
   const wrapField = rootEl.querySelector('#stnr-hub-custom-wrapper-field');
   if (wrapField) wrapField.hidden = (reader.promptWrapperMode || 'none') !== 'custom';
@@ -2753,6 +2761,24 @@ function bindEvents() {
     e.target.value = String(n);
     updateReaderSettings({ promptRetryCount: n });
   });
+  el.querySelector('#stnr-hub-prompt-mode')?.addEventListener('change', (e) => {
+    const mode = e.target.value === 'v5' ? 'v5' : 'simple';
+    updateReaderSettings({ promptMode: mode });
+    const simpleWrap = el.querySelector('#stnr-hub-simple-wrap');
+    const v5Wrap = el.querySelector('#stnr-hub-v5-wrap');
+    if (simpleWrap) simpleWrap.hidden = mode !== 'simple';
+    if (v5Wrap) v5Wrap.hidden = mode !== 'v5';
+  });
+  el.querySelector('#stnr-hub-prompt-simple')?.addEventListener('change', (e) => {
+    const val = e.target.value.trim();
+    updateReaderSettings({ promptSimpleText: val === DEFAULT_SIMPLE_PROMPT_TEMPLATE.trim() ? '' : val });
+  });
+  el.querySelector('#stnr-hub-reset-simple')?.addEventListener('click', () => {
+    updateReaderSettings({ promptSimpleText: '' });
+    const area = el.querySelector('#stnr-hub-prompt-simple');
+    if (area) area.value = DEFAULT_SIMPLE_PROMPT_TEMPLATE;
+    showToast('已恢复默认简洁直出模板');
+  });
   el.querySelector('#stnr-hub-prompt-spec')?.addEventListener('change', (e) => {
     const val = e.target.value.trim();
     updateReaderSettings({ promptSpecText: val === DEFAULT_NOVELAI_V5_SPEC.trim() ? '' : val });
@@ -3243,18 +3269,31 @@ function bindEvents() {
     if (genPromptBtn) genPromptBtn.disabled = true;
 
     try {
-      setGenStep('memory', '正在读取柏宝绘角色库并回放当前章之前的角色记忆…');
+      const isV5Mode = reader.promptMode === 'v5';
       const bookMeta = ensureBookMetadata(ctx);
-      const globalChars = status.isBaiBaiV1 ? await getActiveProviderCharacters(providerId, ctx, channel) : [];
-      const firstParaIdx = typeof selectedUnits[0]?.paraIdx === 'number' ? selectedUnits[0].paraIdx : null;
-      const snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, globalChars, {
-        currentChapterId: ch.chapterId,
-        beforeSourceLine: firstParaIdx,
-      });
-      logInfo(
-        '角色库',
-        `已合并 ${snap.entries.length} 个角色（锁定 ${snap.lockedNames.size} 个 · 回放 ${snap.deltaCount} 章增量${snap.sameChapterApplied ? ` · 含本章 ${snap.sameChapterApplied} 条` : ''}）`,
-      );
+      let snap = { entries: [], lockedNames: new Set(), deltaCount: 0, sameChapterApplied: 0 };
+      if (isV5Mode) {
+        setGenStep('memory', '正在读取柏宝绘角色库并回放当前章之前的角色记忆…');
+        const globalChars = status.isBaiBaiV1 ? await getActiveProviderCharacters(providerId, ctx, channel) : [];
+        const firstParaIdx = typeof selectedUnits[0]?.paraIdx === 'number' ? selectedUnits[0].paraIdx : null;
+        snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, globalChars, {
+          currentChapterId: ch.chapterId,
+          beforeSourceLine: firstParaIdx,
+        });
+        logInfo(
+          '角色库',
+          `已合并 ${snap.entries.length} 个角色（锁定 ${snap.lockedNames.size} 个 · 回放 ${snap.deltaCount} 章增量${snap.sameChapterApplied ? ` · 含本章 ${snap.sameChapterApplied} 条` : ''}）`,
+        );
+      } else {
+        setGenStep('memory', '简洁直出模式：跳过繁琐建档，直接准备正文…');
+        // Still pass book/BaiBai character reference tags softly if any exist
+        const globalChars = status.isBaiBaiV1 ? await getActiveProviderCharacters(providerId, ctx, channel) : [];
+        const firstParaIdx = typeof selectedUnits[0]?.paraIdx === 'number' ? selectedUnits[0].paraIdx : null;
+        snap = computeBookCharSnapshotBeforeChapter(bookMeta, state.selChapterIndex, globalChars, {
+          currentChapterId: ch.chapterId,
+          beforeSourceLine: firstParaIdx,
+        });
+      }
 
       const selectedNames = getSelectedCharNames();
       const taskNote = selectedNames.length ? `【用户指定重点关注角色】${selectedNames.join('、')}` : '';

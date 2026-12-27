@@ -51,6 +51,8 @@ export const DEFAULT_READER_SETTINGS = {
   chapterImageAdapterId: 'same', // Chapter/multi-image channel: 'same' | 'auto' | 'baibai-v1' | 'custom:chapter' | 'none'
   customSingleCommand: '', // Optional fallback slash command template, e.g. '/sd {{prompt}}'
   customChapterCommand: '', // Optional fallback slash command template, e.g. '/sd {{prompt}}'
+  promptMode: 'simple', // 'simple' (fast direct English tags) | 'v5' (full BaiBaiImage V5 spec + thinking + changes)
+  promptSimpleText: '', // Empty falls back to DEFAULT_SIMPLE_PROMPT_TEMPLATE
   promptAssemblyMode: 'independent', // 'independent' | 'preset'
   promptCastMode: 'auto', // 'auto' | 'char-only' | 'user-only' | 'pair' | 'group'
   promptOrientationLock: 'auto', // 'auto' | 'portrait' | 'landscape'

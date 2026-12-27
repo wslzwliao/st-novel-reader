@@ -20,6 +20,13 @@ import { applyStylePresetToPrompt } from './image-provider.js';
 import { logDebug, logError, logInfo, logWarn } from './logger.js';
 import { CHAR_TAG_FIELDS, ensureExtensionSettings, formatCharEntryTag, getSTContext } from './storage.js';
 
+export const DEFAULT_SIMPLE_PROMPT_TEMPLATE = `你是一个小说插画提示词助手。请根据下方选中的小说正文，提炼出最值得画的单一画面瞬间，直接输出适合 NovelAI / Stable Diffusion 使用的英文 danbooru 风格标签（逗号分隔）。
+
+要求：
+1. 包含：人物数量（如 1girl / 1boy 1girl / no humans）、可见外貌与发型瞳色、当前服装、表情与视线、姿势与核心动作、场景与关键道具、景别（close-up / upper body / medium shot / full body / wide shot）、光线与色调氛围。
+2. 严格贴合正文事实，不要编造原文不存在的人物或剧情。
+3. 不要输出质量词、负面词、画师串、中文解释、<thinking> 标签或 Markdown 代码块。`;
+
 export const DEFAULT_NOVELAI_V5_SPEC = `[NovelAI 4.5/V5 Prompt Specification]
 Map every image to one Base Prompt plus zero or more native Character Prompts.
 Each image must contain:
@@ -875,8 +882,139 @@ async function callSTLLM(messages, { signal, ctx }) {
   throw new Error('当前 SillyTavern 未提供 generateRaw / generateQuietPrompt 接口，无法生成 tag。');
 }
 
+function buildSimplePromptMessages({
+  segments,
+  promptText,
+  chapterTitle = '',
+  contextText = '',
+  libraryEntries = [],
+  maxImages = 1,
+  lockedSize = null,
+  taskNote = '',
+  simpleTemplate = '',
+  userName = '',
+  charName = '',
+} = {}) {
+  const sysBase = String(simpleTemplate || '').trim() || DEFAULT_SIMPLE_PROMPT_TEMPLATE;
+  const charHint = Array.isArray(libraryEntries) && libraryEntries.length
+    ? `\n\n可参考的角色固定外貌：\n${libraryEntries.slice(0, 12).map((e) => `- ${e.name}: ${formatCharEntryTag(e) || e.nl || ''}`).join('\n')}`
+    : '';
+  const sizeHint = lockedSize ? `\n画幅倾向：${lockedSize === 'landscape' ? '横图（landscape）' : '竖图（portrait）'}` : '';
+  const roleHint = (userName || charName)
+    ? `\n当前作品信息：主角=${userName || '未知'}，角色=${charName || '未知'}`
+    : '';
+  const formatHint = maxImages > 1
+    ? `\n\n请从中选出 1～${maxImages} 个最具画面感的不同瞬间，仅输出一个 JSON 数组（不要代码围栏或其他文字），格式：\n[{"position":"P1","tag":"1girl, ...","size":"${lockedSize || 'portrait'}"}]`
+    : `\n\n只输出一行英文逗号分隔的 tag，不要任何前后说明、引号、序号或代码块。`;
+
+  const titleLine = chapterTitle ? `章节：${chapterTitle}\n` : '';
+  const prevLine = contextText && String(contextText).trim()
+    ? `前文参考（仅理解上下文，不给此段选图）：\n${String(contextText).trim().slice(-800)}\n\n`
+    : '';
+  const noteLine = taskNote && String(taskNote).trim() ? `${String(taskNote).trim()}\n\n` : '';
+  const body = maxImages > 1
+    ? promptText
+    : segments.map((s) => s.text).join('\n');
+
+  return [
+    { role: 'system', content: `${sysBase}${roleHint}${sizeHint}${formatHint}` },
+    { role: 'user', content: `${titleLine}${charHint ? `${charHint}\n\n` : ''}${noteLine}${prevLine}目标正文：\n${body}` },
+  ];
+}
+
+function parseSimplePromptReply(raw, segments = [], { maxImages = 1, lockedSize = null } = {}) {
+  const { thinking, cleaned } = extractThinking(raw);
+  let text = String(cleaned || '')
+    .replace(/^```(?:json|text|tags)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!text) throw new Error('模型返回空内容');
+
+  const posMap = new Map(
+    (Array.isArray(segments) ? segments : []).map((s) => [s.id || s.label, s.sourceLine ?? 0]),
+  );
+  const firstSeg = segments[0] || { id: 'P1', sourceLine: 0 };
+
+  const inferSize = (val, tagText) => {
+    if (lockedSize === 'portrait' || lockedSize === 'landscape') return lockedSize;
+    if (val) return normalizeOrientation(val);
+    if (/\b(wide shot|panoramic|crowd|landscape|scenery)\b/i.test(tagText)) return 'landscape';
+    return 'portrait';
+  };
+
+  // Try JSON array / object first (multi-image or if model chose JSON)
+  if (text.startsWith('[') || text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text.replace(/,\s*([}\]])/g, '$1'));
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.images)
+          ? parsed.images
+          : [parsed];
+      const images = [];
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const tag = String(item.tag ?? item.prompt ?? '').trim().replace(/[\r\n]+/g, ' ');
+        if (!tag) continue;
+        const rawPos = String(item.position ?? item.id ?? '').trim().toUpperCase();
+        const validPos = rawPos && posMap.has(rawPos) ? rawPos : firstSeg.id;
+        const sourceLine = posMap.has(validPos) ? posMap.get(validPos) : firstSeg.sourceLine;
+        const size = inferSize(item.size ?? item.orientation, tag);
+        images.push({
+          position: validPos,
+          sourceLine,
+          tag,
+          nl: '',
+          negative: String(item.negative ?? '').trim(),
+          characters: [],
+          size,
+          aspectRatio: size === 'landscape' ? '4:3' : '3:4',
+          structured: { position: validPos, tag, size },
+        });
+        if (images.length >= maxImages) break;
+      }
+      if (images.length > 0) {
+        return { thinking, images, changes: [], droppedChanges: 0, parsedAs: 'simple-json' };
+      }
+    } catch {
+      // Fall through to plain tag text
+    }
+  }
+
+  // Plain comma-separated tags (most common & fastest path)
+  const cleanTag = text
+    .replace(/^(?:prompt|tags?)\s*[:：]\s*/i, '')
+    .replace(/[\r\n]+/g, ', ')
+    .replace(/,\s*,+/g, ', ')
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .trim();
+  if (!cleanTag) throw new Error('未能提取到有效提示词');
+
+  const size = inferSize(null, cleanTag);
+  return {
+    thinking,
+    images: [
+      {
+        position: firstSeg.id,
+        sourceLine: firstSeg.sourceLine,
+        tag: cleanTag,
+        nl: '',
+        negative: '',
+        characters: [],
+        size,
+        aspectRatio: size === 'landscape' ? '4:3' : '3:4',
+        structured: { position: firstSeg.id, tag: cleanTag, size },
+      },
+    ],
+    changes: [],
+    droppedChanges: 0,
+    parsedAs: 'simple-tags',
+  };
+}
+
 /**
- * Full Step-1 runner: assemble messages -> call ST LLM -> strict parse -> auto retry.
+ * Full Step-1 runner: assemble messages -> call ST LLM -> parse.
+ * Defaults to fast 'simple' direct tag generation; 'v5' enables full BaiBaiImage V5 spec + thinking + changes.
  */
 export async function generateTagPlanFromProse({
   units = null,
@@ -913,6 +1051,56 @@ export async function generateTagPlanFromProse({
   const { segments, promptText } = buildTargetSegments(units && units.length ? units : prose);
   if (!segments.length) {
     throw new Error('选中的正文为空，无法生成 tag。');
+  }
+
+  const promptMode = reader.promptMode === 'v5' ? 'v5' : 'simple';
+
+  // Fast default path: simple direct English tag prompt (like the original method)
+  if (promptMode === 'simple') {
+    const simpleMessages = buildSimplePromptMessages({
+      segments,
+      promptText,
+      chapterTitle,
+      contextText,
+      libraryEntries,
+      maxImages: targetMax,
+      lockedSize,
+      taskNote,
+      simpleTemplate: reader.promptSimpleText || '',
+      userName: String(ctx?.name1 || '').trim(),
+      charName: String(ctx?.name2 || '').trim(),
+    });
+    logInfo('提示词', `已组装请求（简洁直出模式）`, {
+      segments: segments.length,
+      maxImages: targetMax,
+      lockedSize: lockedSize || 'auto',
+    });
+
+    onStep?.('llm', '正在调用模型生成 tag（简洁直出）…');
+    logInfo('提示词', '正在调用模型生成 tag（简洁直出）…');
+    const rawReply = await callSTLLM(simpleMessages, { signal, ctx });
+    if (signal?.aborted) {
+      const ab = new Error('已取消生成 tag');
+      ab.code = 'aborted';
+      throw ab;
+    }
+
+    onStep?.('parse', '正在整理提示词…');
+    const plan = parseSimplePromptReply(rawReply, segments, { maxImages: targetMax, lockedSize });
+    const formattedText =
+      plan.images.length === 1
+        ? plan.images[0].tag
+        : JSON.stringify(
+            plan.images.map((it) => ({ position: it.position, tag: it.tag, size: it.size })),
+            null,
+            2,
+          );
+    logInfo('解析', `简洁模式完成：${plan.images.length} 张图（${plan.parsedAs}）`);
+    return {
+      ...plan,
+      segments,
+      formattedText,
+    };
   }
 
   const assemblyMode = reader.promptAssemblyMode === 'preset' ? 'preset' : 'independent';

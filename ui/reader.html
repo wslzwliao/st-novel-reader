@@ -178,27 +178,26 @@
       <!-- 4. Prompt Specification & Output -->
       <section class="stnr-cfg-card">
         <div class="stnr-cfg-head">
-          <h3 class="stnr-cfg-title">提示词规范与输出</h3>
+          <h3 class="stnr-cfg-title">提示词生成方式与规范</h3>
           <button type="button" class="stnr-text-btn" id="stnr-hub-reset-spec">恢复默认 V5 规范</button>
         </div>
 
-        <div class="stnr-cfg-two-col">
+        <div class="stnr-field">
+          <div class="stnr-field-label">提示词生成方式</div>
+          <select id="stnr-hub-prompt-mode" class="stnr-input">
+            <option value="simple">简洁直出（默认 · 快，直接输出英文 tag）</option>
+            <option value="v5">柏宝绘 V5 规范（长思考 + 角色建档 + 多角色拆槽）</option>
+          </select>
+        </div>
+
+        <div id="stnr-hub-simple-wrap">
           <div class="stnr-field">
-            <div class="stnr-field-label">消息组装模式</div>
-            <select id="stnr-hub-assembly-mode" class="stnr-input">
-              <option value="independent">独立模式（含角色卡/人设/规范）</option>
-              <option value="preset">预设模式（只读剧情素材封装）</option>
-            </select>
-          </div>
-          <div class="stnr-field">
-            <div class="stnr-field-label">出场角色策略</div>
-            <select id="stnr-hub-cast-mode" class="stnr-input">
-              <option value="auto">自动（按剧情主次）</option>
-              <option value="char-only">仅角色（不含我 / 第一人称 POV）</option>
-              <option value="user-only">仅主角（只画我）</option>
-              <option value="pair">双人同框优先</option>
-              <option value="group">群像优先</option>
-            </select>
+            <div class="stnr-cfg-head">
+              <div class="stnr-field-label">简洁直出提示词模板</div>
+              <button type="button" class="stnr-text-btn" id="stnr-hub-reset-simple">恢复默认简洁模板</button>
+            </div>
+            <textarea id="stnr-hub-prompt-simple" class="stnr-input stnr-textarea" rows="5" placeholder="留空则使用内置简洁直出提示词…"></textarea>
+            <div class="stnr-cfg-hint">单图直接输出一行英文 tag，多图输出极简 JSON 数组，速度快、不容易掉格式；出图仍走柏宝绘 API v1（自动套用柏宝绘画师串/质量词）。</div>
           </div>
         </div>
 
@@ -206,20 +205,6 @@
           <div class="stnr-field">
             <div class="stnr-field-label">整章手动上限（张）</div>
             <input type="number" id="stnr-hub-max-chapter" class="stnr-input stnr-num" min="1" max="12" value="4" />
-          </div>
-          <div class="stnr-field">
-            <div class="stnr-field-label">解析失败自动重试次数</div>
-            <input type="number" id="stnr-hub-retry-count" class="stnr-input stnr-num" min="0" max="3" value="1" />
-          </div>
-        </div>
-
-        <div class="stnr-cfg-two-col">
-          <div class="stnr-field">
-            <div class="stnr-field-label">编辑器显示格式</div>
-            <select id="stnr-hub-prompt-output-format" class="stnr-input">
-              <option value="json">JSON 结构化（推荐）</option>
-              <option value="tags">纯 Tag 文本</option>
-            </select>
           </div>
           <div class="stnr-field">
             <div class="stnr-field-label">包裹方式（兜底/复制用）</div>
@@ -238,16 +223,52 @@
           <input type="text" id="stnr-hub-custom-wrapper" class="stnr-input" placeholder="例如：<bbi_image>{{content}}</bbi_image>" />
         </div>
 
-        <div class="stnr-toggle-list">
-          <label class="stnr-field-row">
-            <span>启用英文自然语言 nl 字段（关闭则纯 Tag 输出）</span>
-            <input type="checkbox" class="stnr-checkbox" data-setting-toggle="promptIncludeNl" />
-          </label>
-        </div>
+        <div id="stnr-hub-v5-wrap" hidden>
+          <div class="stnr-cfg-two-col">
+            <div class="stnr-field">
+              <div class="stnr-field-label">消息组装模式</div>
+              <select id="stnr-hub-assembly-mode" class="stnr-input">
+                <option value="independent">独立模式（含角色卡/人设/规范）</option>
+                <option value="preset">预设模式（只读剧情素材封装）</option>
+              </select>
+            </div>
+            <div class="stnr-field">
+              <div class="stnr-field-label">出场角色策略</div>
+              <select id="stnr-hub-cast-mode" class="stnr-input">
+                <option value="auto">自动（按剧情主次）</option>
+                <option value="char-only">仅角色（不含我 / 第一人称 POV）</option>
+                <option value="user-only">仅主角（只画我）</option>
+                <option value="pair">双人同框优先</option>
+                <option value="group">群像优先</option>
+              </select>
+            </div>
+          </div>
 
-        <div class="stnr-field">
-          <div class="stnr-field-label">提示词书写规范（独立编辑，支持 {{#nl}}…{{/nl}} / {{^nl}}…{{/nl}}）</div>
-          <textarea id="stnr-hub-prompt-spec" class="stnr-input stnr-textarea stnr-spec-textarea" rows="7" placeholder="留空则使用内置 NovelAI 4.5/V5 规范…"></textarea>
+          <div class="stnr-cfg-two-col">
+            <div class="stnr-field">
+              <div class="stnr-field-label">编辑器显示格式</div>
+              <select id="stnr-hub-prompt-output-format" class="stnr-input">
+                <option value="json">JSON 结构化（推荐）</option>
+                <option value="tags">纯 Tag 文本</option>
+              </select>
+            </div>
+            <div class="stnr-field">
+              <div class="stnr-field-label">解析失败自动重试次数</div>
+              <input type="number" id="stnr-hub-retry-count" class="stnr-input stnr-num" min="0" max="3" value="1" />
+            </div>
+          </div>
+
+          <div class="stnr-toggle-list">
+            <label class="stnr-field-row">
+              <span>启用英文自然语言 nl 字段（关闭则纯 Tag 输出）</span>
+              <input type="checkbox" class="stnr-checkbox" data-setting-toggle="promptIncludeNl" />
+            </label>
+          </div>
+
+          <div class="stnr-field">
+            <div class="stnr-field-label">提示词书写规范（独立编辑，支持 {{#nl}}…{{/nl}} / {{^nl}}…{{/nl}}）</div>
+            <textarea id="stnr-hub-prompt-spec" class="stnr-input stnr-textarea stnr-spec-textarea" rows="7" placeholder="留空则使用内置 NovelAI 4.5/V5 规范…"></textarea>
+          </div>
         </div>
       </section>
 
