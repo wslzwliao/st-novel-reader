@@ -1,7 +1,7 @@
 /**
  * st-novel-reader: Modular Third-Party Integration Registry & Event Bus
  *
- * Allows external SillyTavern extensions (e.g. ST-BaiBai-Image, TTS, annotators,
+ * Allows external SillyTavern extensions (e.g. image generation, TTS, annotators,
  * translators, reading trackers) to integrate without coupling core reader code.
  */
 
@@ -97,6 +97,10 @@ export function listAdapters() {
     capabilities: adapter.capabilities || [],
     available: Boolean(safeCall(adapter.isAvailable)),
   }));
+}
+
+export function getRawAdapters() {
+  return [...adapters.values()];
 }
 
 /**

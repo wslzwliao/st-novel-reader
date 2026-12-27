@@ -19,6 +19,7 @@ import {
   decodeTextBytes,
   parseChapters,
 } from './chapter-parser.js';
+import { loadEpubSource } from './epub-parser.js';
 import { emit } from './integrations.js';
 import {
   EXTRA_KEY,
@@ -53,7 +54,7 @@ export async function loadTxtSource(fileOrBuffer, preferredEncoding = 'auto', fa
     fileName = fileOrBuffer.name || fallbackName;
     fileSize = fileOrBuffer.size ?? bytes.byteLength;
   } else {
-    throw new Error('不支持的文件输入，请选择本地 .txt 文件。');
+    throw new Error('不支持的文件输入，请选择本地 .txt 或 .epub 文件。');
   }
 
   if (bytes.byteLength === 0) {
@@ -64,8 +65,10 @@ export async function loadTxtSource(fileOrBuffer, preferredEncoding = 'auto', fa
   const titleFromFile = fileName.replace(/\.[^.]+$/, '').trim() || '未命名书籍';
 
   return {
+    format: 'txt',
     fileName,
     suggestedTitle: titleFromFile,
+    author: '',
     fileSize,
     bytes,
     text: decoded.text,
@@ -74,6 +77,42 @@ export async function loadTxtSource(fileOrBuffer, preferredEncoding = 'auto', fa
     replacementCount: decoded.replacementCount,
     sourceHash: computeContentHash(decoded.text),
   };
+}
+
+/**
+ * Detect whether raw bytes look like a ZIP/EPUB archive.
+ */
+function isZipMagic(bytes) {
+  return (
+    bytes &&
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    (bytes[2] === 0x03 || bytes[2] === 0x05) &&
+    (bytes[3] === 0x04 || bytes[3] === 0x06)
+  );
+}
+
+/**
+ * Unified loader supporting both `.txt` and `.epub` novel files.
+ * @param {File | Blob | ArrayBuffer | Uint8Array} fileOrBuffer
+ * @param {string} [preferredEncoding='auto']
+ * @param {string} [fallbackName='novel.txt']
+ */
+export async function loadNovelSource(fileOrBuffer, preferredEncoding = 'auto', fallbackName = 'novel.txt') {
+  const name =
+    (fileOrBuffer && typeof fileOrBuffer === 'object' && 'name' in fileOrBuffer && fileOrBuffer.name) ||
+    fallbackName;
+  if (/\.epub$/i.test(String(name))) {
+    return loadEpubSource(fileOrBuffer, name);
+  }
+  if (fileOrBuffer instanceof Uint8Array && isZipMagic(fileOrBuffer)) {
+    return loadEpubSource(fileOrBuffer, name.replace(/\.txt$/i, '.epub'));
+  }
+  if (fileOrBuffer instanceof ArrayBuffer && isZipMagic(new Uint8Array(fileOrBuffer))) {
+    return loadEpubSource(fileOrBuffer, name.replace(/\.txt$/i, '.epub'));
+  }
+  return loadTxtSource(fileOrBuffer, preferredEncoding, name);
 }
 
 /**

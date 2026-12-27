@@ -6,7 +6,7 @@
  * 2. Chapter metadata lives in `message.extra.st_novel_reader`.
  * 3. Book metadata, recovery index, progress, bookmarks, and illustration refs
  *    live in `chat_metadata.st_novel_reader` and `extensionSettings['st-novel-reader']`.
- * 4. Large binary assets (covers / BaiBai-Image dataUrls) are stored in IndexedDB
+ * 4. Large binary assets (covers / generated illustrations) are stored in IndexedDB
  *    to avoid bloating SillyTavern JSON chat files or settings.json on mobile Termux.
  */
 
@@ -20,7 +20,15 @@ const IDB_NAME = 'st-novel-reader-media';
 const IDB_VERSION = 1;
 const IDB_STORE = 'assets';
 
+export const DEFAULT_STYLE_PRESETS = [
+  { id: 'light-novel', name: '轻小说插画', suffix: 'light novel illustration, delicate lineart, soft lighting, expressive characters, clean composition' },
+  { id: 'cinematic', name: '电影光影', suffix: 'cinematic film still, atmospheric lighting, shallow depth of field, rich color grading, natural texture' },
+  { id: 'ink-chinese', name: '水墨古风', suffix: 'traditional Chinese ink wash aesthetic, muted mineral pigments, poetic atmosphere, painterly brushwork' },
+  { id: 'painterly', name: '日系厚涂', suffix: 'anime painterly illustration, luminous highlights, detailed background, dynamic composition, rich mood' },
+];
+
 export const DEFAULT_READER_SETTINGS = {
+  entryTarget: 'bookshelf', // 'bookshelf' | 'reader'
   theme: 'parchment', // 'paper' | 'parchment' | 'linen' | 'sage' | 'sky' | 'blush' | 'charcoal' | 'night' | 'oled'
   pageTurnMode: 'scroll', // 'scroll' | 'slide'
   fontFamily: 'serif-cn', // 'serif-cn' | 'kai-cn' | 'sans-cn' | 'system' | 'mono'
@@ -37,6 +45,11 @@ export const DEFAULT_READER_SETTINGS = {
   showIllustrations: true,
   collapseImages: false,
   showEntryButton: true,
+  activeImageAdapterId: 'auto', // 'auto' | '<providerId>' | 'none'
+  backgroundGenerate: true,
+  selectedStylePresetId: 'none',
+  defaultCharacterIds: [],
+  stylePresets: DEFAULT_STYLE_PRESETS.map((p) => ({ ...p })),
   writeLegacyMarker: false, // OFF by default so message.mes stays 100% pure
   suppressChatDomDuringImport: true,
 };
@@ -134,6 +147,12 @@ export function ensureExtensionSettings(ctx = getSTContext()) {
   const settings = root[MODULE_NAME];
   settings.schemaVersion = SCHEMA_VERSION;
   settings.reader = { ...DEFAULT_READER_SETTINGS, ...(settings.reader || {}) };
+  if (!Array.isArray(settings.reader.stylePresets)) {
+    settings.reader.stylePresets = DEFAULT_STYLE_PRESETS.map((p) => ({ ...p }));
+  }
+  if (!Array.isArray(settings.reader.defaultCharacterIds)) {
+    settings.reader.defaultCharacterIds = [];
+  }
   if (!settings.books || typeof settings.books !== 'object') {
     settings.books = {};
   }
@@ -218,9 +237,23 @@ export function syncBookRegistry(bookMeta, chapterCount, ctx = getSTContext()) {
   const chatKey = getCurrentChatKey(ctx);
   if (!chatKey || !bookMeta) return;
 
+  const charId = ctx?.characterId ?? ctx?.this_chid ?? null;
+  const chatId =
+    (typeof ctx?.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : null) ||
+    ctx?.chatId ||
+    ctx?.chat_file ||
+    null;
+  const charName =
+    ctx?.characters?.[charId]?.name ||
+    ctx?.name2 ||
+    '';
+
   settings.books[chatKey] = {
     bookId: bookMeta.bookId,
     chatKey,
+    characterId: charId,
+    characterName: charName,
+    chatId,
     title: bookMeta.title,
     author: bookMeta.author || '',
     chapterCount: Number(chapterCount || 0),
@@ -229,6 +262,18 @@ export function syncBookRegistry(bookMeta, chapterCount, ctx = getSTContext()) {
     updatedAt: new Date().toISOString(),
   };
   saveExtensionSettings(ctx);
+}
+
+/**
+ * Remove a book entry from the bookshelf registry without deleting any SillyTavern chat messages.
+ */
+export function removeBookFromRegistry(chatKey, ctx = getSTContext()) {
+  if (!chatKey) return false;
+  const settings = ensureExtensionSettings(ctx);
+  if (!settings.books || !(chatKey in settings.books)) return false;
+  delete settings.books[chatKey];
+  saveExtensionSettings(ctx);
+  return true;
 }
 
 /**
@@ -275,7 +320,7 @@ export function updateReaderSettings(patch, ctx = getSTContext()) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* IndexedDB Media Store (for covers & BaiBai-Image generated illustrations)  */
+/* IndexedDB Media Store (for covers & generated illustrations)               */
 /* -------------------------------------------------------------------------- */
 
 const memoryAssetFallback = new Map();
