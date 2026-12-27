@@ -1,0 +1,6 @@
+{
+  "name": "st-novel-reader",
+  "description": "Standalone SillyTavern novel reader extension with TXT chapter import, isolated metadata storage, bookmarks, reading settings, and ST-BaiBai-Image integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,44 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --paper-bg: #f7f4ee;
+    --paper-surface: #eee9de;
+    --paper-ink: #1f1c18;
+    --paper-muted: #665e54;
+    --paper-border: #dad1c2;
+    --paper-accent: #843a24;
+  }
+
+  .dark {
+    --paper-bg: #141518;
+    --paper-surface: #1c1e23;
+    --paper-ink: #dedbd4;
+    --paper-muted: #938e85;
+    --paper-border: #2c2f36;
+    --paper-accent: #cf9363;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: var(--paper-bg);
+    color: var(--paper-ink);
+    font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.font-editorial {
+  font-family: "Source Serif 4", "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+}
+
+.font-display-serif {
+  font-family: "Cormorant Garamond", "Noto Serif SC", Georgia, serif;
+}
+
+.font-code {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}

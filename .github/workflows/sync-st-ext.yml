@@ -1,0 +1,64 @@
+name: Sync st-novel-reader to st-ext
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'st-novel-reader/**'
+      - '.github/workflows/sync-st-ext.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-st-ext
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Stage st-novel-reader contents
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          cp -a st-novel-reader/. "$TMP_DIR/"
+          echo "STAGE_DIR=$TMP_DIR" >> "$GITHUB_ENV"
+
+      - name: Commit fast-forward update to st-ext
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin st-ext >/dev/null 2>&1; then
+            git fetch origin st-ext:st-ext
+            git checkout st-ext
+            # Clear existing tracked files while keeping .git intact
+            git rm -rf --ignore-unmatch . >/dev/null
+            # Also remove any leftover untracked files except .git
+            find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          else
+            git checkout --orphan st-ext
+            git rm -rf --ignore-unmatch . >/dev/null
+            find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          fi
+
+          cp -a "$STAGE_DIR"/. .
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No changes in st-novel-reader/; skipping push."
+            exit 0
+          fi
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          git commit -m "Sync st-novel-reader from main (${SHORT_SHA})"
+          git push origin st-ext
