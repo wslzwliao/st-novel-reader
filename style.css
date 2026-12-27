@@ -1827,9 +1827,92 @@
   border-top: 1px dashed var(--stnr-border);
 }
 
+#stnr-root .stnr-cfg-divider {
+  height: 1px;
+  background: var(--stnr-border);
+  margin: 2px 0;
+}
+
+#stnr-root .stnr-cfg-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+#stnr-root .stnr-spec-textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  min-height: 148px;
+  resize: vertical;
+}
+
+#stnr-root .stnr-advanced-box {
+  border: 1px dashed var(--stnr-border);
+  border-radius: 10px;
+  background: var(--stnr-bg);
+  padding: 8px 12px;
+}
+
+#stnr-root .stnr-advanced-box > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--stnr-muted);
+  font-weight: 500;
+  user-select: none;
+}
+
+#stnr-root .stnr-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+#stnr-root .stnr-btn-step {
+  border-color: var(--stnr-accent);
+  color: var(--stnr-accent);
+  background: var(--stnr-accent-soft);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+#stnr-root .stnr-prompt-meta {
+  font-size: 11.5px;
+  color: var(--stnr-muted);
+  line-height: 1.45;
+}
+
+#stnr-root .stnr-thinking-box {
+  border: 1px solid var(--stnr-border);
+  border-radius: 8px;
+  background: var(--stnr-bg);
+  padding: 6px 10px;
+}
+
+#stnr-root .stnr-thinking-box > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--stnr-muted);
+  user-select: none;
+}
+
+#stnr-root .stnr-thinking-box pre {
+  margin: 8px 0 2px;
+  max-height: 140px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--stnr-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
 @media (max-width: 640px) {
   #stnr-root .stnr-hub-header { padding: 10px 12px; }
   #stnr-root .stnr-hub-title { font-size: 14px; }
   #stnr-root .stnr-hub-ver { display: none; }
   #stnr-root .stnr-bookshelf-grid { grid-template-columns: 1fr; }
+  #stnr-root .stnr-cfg-two-col { grid-template-columns: 1fr; }
 }

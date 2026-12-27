@@ -49,8 +49,18 @@ export const DEFAULT_READER_SETTINGS = {
   showEntryButton: true,
   activeImageAdapterId: 'auto', // Single-image channel: 'auto' | '<providerId>' | 'slash:<cmd>' | 'custom:single' | 'none'
   chapterImageAdapterId: 'same', // Chapter/multi-image channel: 'same' | 'auto' | '<providerId>' | 'slash:<cmd>' | 'custom:chapter' | 'none'
-  customSingleCommand: '', // e.g. '/sd {{prompt}}'
-  customChapterCommand: '', // e.g. '/sd {{prompt}}'
+  customSingleCommand: '', // Optional fallback slash command template, e.g. '/sd {{prompt}}'
+  customChapterCommand: '', // Optional fallback slash command template, e.g. '/sd {{prompt}}'
+  promptGenMode: 'auto', // 'auto' | 'plugin' | 'st-llm'
+  promptOutputFormat: 'json', // 'json' | 'tags'
+  promptWrapperMode: 'none', // 'none' | 'bbi_image' | 'image_tag' | 'slash_image' | 'custom'
+  customPromptWrapper: '', // e.g. '<bbi_image>{{content}}</bbi_image>'
+  promptIncludeNl: true, // toggle {{#nl}} vs {{^nl}} in prompt spec
+  promptMaxImagesSingle: 1,
+  promptMaxImagesChapter: 4,
+  autoGeneratePromptOnClick: true, // Auto-run prose->prompt step when user clicks generate on raw prose
+  showThinkingPreview: true,
+  promptSpecText: '', // Empty falls back to DEFAULT_NOVELAI_V5_SPEC in prompt-builder.js
   backgroundGenerate: true,
   selectedStylePresetId: 'none',
   defaultCharacterIds: [],

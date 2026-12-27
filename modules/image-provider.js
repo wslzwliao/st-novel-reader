@@ -310,22 +310,62 @@ function wrapCustomSlashProvider(channel, ctx = getSTContext()) {
 /* Layer 1: JS API Provider Wrapper & Discovery                               */
 /* -------------------------------------------------------------------------- */
 
+function detectPromptGenMethod(api) {
+  if (!api || typeof api !== 'object') return null;
+  for (const key of ['generatePrompt', 'generateFromProse', 'processProse', 'buildPrompts']) {
+    if (typeof api[key] === 'function') return api[key].bind(api);
+  }
+  return null;
+}
+
+export function hasNativePromptGenerator(provider) {
+  return Boolean(
+    provider &&
+      (typeof provider.generatePrompt === 'function' ||
+        typeof provider.generateFromProse === 'function' ||
+        typeof provider.processProse === 'function' ||
+        typeof provider.buildPrompts === 'function'),
+  );
+}
+
 function wrapGlobalApi(id, displayName, api) {
+  const promptGenFn = detectPromptGenMethod(api);
+  const genFn =
+    typeof api?.generate === 'function'
+      ? api.generate.bind(api)
+      : typeof api?.generateImage === 'function'
+        ? api.generateImage.bind(api)
+        : typeof api?.renderFromText === 'function'
+          ? api.renderFromText.bind(api)
+          : typeof api?.renderMessage === 'function'
+            ? api.renderMessage.bind(api)
+            : null;
+
+  const caps = ['illustration', 'multi'];
+  if (typeof api?.getCharacters === 'function') caps.push('characters');
+  if (promptGenFn) caps.push('prompt-gen');
+
   return {
     id,
     name: api.displayName || api.name || displayName,
     kind: 'js-api',
     version: api.version || 'api-v1',
-    capabilities: ['illustration', 'multi', ...(typeof api.getCharacters === 'function' ? ['characters'] : [])],
-    isAvailable: () => typeof api?.generate === 'function',
+    capabilities: caps,
+    supportsPromptGen: Boolean(promptGenFn),
+    isAvailable: () => Boolean(genFn),
+    generatePrompt: promptGenFn || undefined,
     async getStatus() {
       if (typeof api.getBackendStatus !== 'function') {
-        return { available: true, ready: true, label: '已就绪（未提供状态接口）' };
+        return {
+          available: Boolean(genFn),
+          ready: Boolean(genFn),
+          label: promptGenFn ? '已就绪 · 支持插件生成提示词' : '已就绪 · 先生成提示词再调用',
+        };
       }
       try {
         const status = await api.getBackendStatus();
         if (typeof status === 'string') {
-          return { available: true, ready: true, label: status, raw: status };
+          return { available: Boolean(genFn), ready: true, label: status, raw: status };
         }
         const ready =
           status?.ready ??
@@ -333,16 +373,17 @@ function wrapGlobalApi(id, displayName, api) {
           status?.online ??
           status?.ok ??
           true;
+        const baseLabel = status?.message || status?.label || (ready ? '后端已就绪' : '后端未连接');
         return {
-          available: true,
+          available: Boolean(genFn),
           ready: Boolean(ready),
           backend: status?.backend || status?.provider || status?.type || 'unknown',
-          label: status?.message || status?.label || (ready ? '后端已就绪' : '后端未连接'),
+          label: promptGenFn ? `${baseLabel} · 支持原生提示词` : baseLabel,
           raw: status,
         };
       } catch (err) {
         return {
-          available: true,
+          available: Boolean(genFn),
           ready: false,
           label: `状态读取失败：${err?.message || String(err)}`,
         };
@@ -360,7 +401,10 @@ function wrapGlobalApi(id, displayName, api) {
       }
     },
     async generate(options, callbacks) {
-      return api.generate(options, callbacks);
+      if (!genFn) {
+        throw new Error(`${displayName} 未提供可用的生图方法。`);
+      }
+      return genFn(options, callbacks);
     },
   };
 }
@@ -373,11 +417,15 @@ function discoverExternalProviders(ctx = getSTContext()) {
     discovered.push({ kind: 'js-api', ...p });
   }
 
-  // Layer 1b) Explicitly registered via integrations.registerAdapter() with generate()
+  // Layer 1b) Explicitly registered via integrations.registerAdapter() with generate() or prompt-gen
   for (const raw of getRawAdapters()) {
     if (discovered.some((p) => p.id === raw.id)) continue;
-    if (typeof raw.generate === 'function') {
-      discovered.push({ kind: 'js-api', ...raw });
+    if (typeof raw.generate === 'function' || detectPromptGenMethod(raw)) {
+      const normalized =
+        typeof raw.getStatus === 'function' && typeof raw.getCharacters === 'function'
+          ? { kind: 'js-api', supportsPromptGen: Boolean(detectPromptGenMethod(raw)), ...raw }
+          : wrapGlobalApi(raw.id, raw.name || raw.id, raw);
+      discovered.push(normalized);
     }
   }
 
@@ -387,7 +435,7 @@ function discoverExternalProviders(ctx = getSTContext()) {
     : [];
   for (let i = 0; i < genericList.length; i++) {
     const api = genericList[i];
-    if (api && typeof api.generate === 'function') {
+    if (api && (typeof api.generate === 'function' || typeof api.generateImage === 'function' || detectPromptGenMethod(api))) {
       const id = api.id || `global-provider-${i + 1}`;
       if (!discovered.some((p) => p.id === id)) {
         discovered.push(wrapGlobalApi(id, api.name || `外部生图插件 #${i + 1}`, api));
@@ -397,13 +445,13 @@ function discoverExternalProviders(ctx = getSTContext()) {
 
   // Layer 1d) Silent compatibility probe for existing community global image APIs
   const compatCandidates = [
-    ['community-image-api-1', 'STBaiBaiImage', '兼容生图扩展'],
+    ['community-image-api-1', 'STBaiBaiImage', '兼容生图扩展（BaiBai）'],
     ['community-image-api-2', 'STImageGen', '通用生图扩展'],
     ['community-image-api-3', 'STImageAPI', '外部生图接口'],
   ];
   for (const [id, key, fallbackLabel] of compatCandidates) {
     const api = globalThis[key];
-    if (api && typeof api === 'object' && typeof api.generate === 'function') {
+    if (api && typeof api === 'object' && (typeof api.generate === 'function' || typeof api.generateImage === 'function' || typeof api.renderMessage === 'function' || detectPromptGenMethod(api))) {
       if (!discovered.some((p) => p.id === id)) {
         discovered.push(wrapGlobalApi(id, fallbackLabel, api));
       }
@@ -463,13 +511,22 @@ export function registerImageProvider(provider) {
  * List all discovered/registered image providers (JS API + slash commands + custom templates).
  */
 export function getAvailableImageProviders(ctx = getSTContext()) {
-  return discoverExternalProviders(ctx).map((p) => ({
-    id: p.id,
-    name: p.name || p.id,
-    kind: p.kind || 'js-api',
-    version: p.version || '1.0',
-    available: typeof p.isAvailable === 'function' ? Boolean(p.isAvailable(ctx)) : true,
-  }));
+  const rank = (p) => {
+    if (p.kind === 'js-api' && hasNativePromptGenerator(p)) return 0;
+    if (p.kind === 'js-api') return 1;
+    if (p.kind === 'slash') return 2;
+    return 3;
+  };
+  return discoverExternalProviders(ctx)
+    .sort((a, b) => rank(a) - rank(b))
+    .map((p) => ({
+      id: p.id,
+      name: p.name || p.id,
+      kind: p.kind || 'js-api',
+      version: p.version || '1.0',
+      supportsPromptGen: hasNativePromptGenerator(p),
+      available: typeof p.isAvailable === 'function' ? Boolean(p.isAvailable(ctx)) : true,
+    }));
 }
 
 /**
@@ -554,6 +611,7 @@ export async function getActiveProviderStatus(preferredId = null, ctx = getSTCon
       providerId: provider.id,
       providerName: provider.name || provider.id,
       kind: provider.kind || 'js-api',
+      supportsPromptGen: hasNativePromptGenerator(provider),
       label: status.label || `${provider.name || provider.id} 已就绪`,
     };
   } catch (err) {
@@ -563,6 +621,7 @@ export async function getActiveProviderStatus(preferredId = null, ctx = getSTCon
       providerId: provider.id,
       providerName: provider.name || provider.id,
       kind: provider.kind || 'js-api',
+      supportsPromptGen: hasNativePromptGenerator(provider),
       label: `状态读取失败：${err?.message || String(err)}`,
     };
   }
@@ -613,6 +672,8 @@ export async function generateChapterIllustration(
     channel = 'single',
     maxImages = null,
     aspectRatio = '4:3',
+    structured = null,
+    promptItems = null,
     extraOptions = {},
   },
   callbacks = {},
@@ -622,19 +683,72 @@ export async function generateChapterIllustration(
   const limit = Math.max(1, Number(maxImages) || (safeChannel === 'chapter' ? 8 : 1));
   const provider = resolveActiveImageProvider(providerId, ctx, safeChannel);
   if (!provider) {
-    throw new Error('当前通道没有可用的生图插件。请先在「书架 → 设置」选择插件或填写自定义斜杠命令。');
+    throw new Error('当前通道没有可用的生图插件。请先在「书架 → 设置」中选择生图插件。');
   }
   if (!chapterId) {
     throw new Error('缺少章节 ID，无法关联配图。');
   }
 
-  const finalPrompt = applyStylePresetToPrompt(prompt, stylePresetId, ctx);
-  if (!finalPrompt) {
-    throw new Error('请先选择正文段落或输入提示词。');
+  // Multi-item path: when prompt-builder produced multiple structured image prompts (e.g. P2, P6, P10),
+  // invoke the plugin for each item with its own aspect ratio, structured JSON, and paragraph anchor.
+  if (Array.isArray(promptItems) && promptItems.length > 1 && !extraOptions.__singleItemPass) {
+    const allRecords = [];
+    const items = promptItems.slice(0, limit);
+    const parentBatchId = `batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    let firstDataUrl = null;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      callbacks.onProgress?.(`正在生成第 ${i + 1} / ${items.length} 张…`);
+      const singleRes = await generateChapterIllustration(
+        {
+          chapterId,
+          chapterIndex,
+          chapterTitle,
+          paragraphIndex: typeof it.paragraphIndex === 'number' ? it.paragraphIndex : paragraphIndex,
+          rawSelection: it.rawSelection || rawSelection,
+          prompt: it.prompt,
+          negativePrompt,
+          characterIds,
+          stylePresetId: it.skipStyleAppend ? 'none' : stylePresetId,
+          providerId: provider.id,
+          channel: 'single',
+          maxImages: 1,
+          aspectRatio: it.aspectRatio || aspectRatio,
+          structured: it.structured || null,
+          extraOptions: { ...extraOptions, __singleItemPass: true, __batchId: parentBatchId },
+        },
+        callbacks,
+        ctx,
+      );
+      if (!firstDataUrl) firstDataUrl = singleRes.dataUrl;
+      allRecords.push(...(singleRes.records || []));
+    }
+    return {
+      record: allRecords[0],
+      records: allRecords,
+      dataUrl: firstDataUrl,
+      count: allRecords.length,
+      batchId: parentBatchId,
+      channel: safeChannel,
+    };
   }
+
+  const finalPrompt = extraOptions.__skipStyleAppend
+    ? String(prompt || '').trim()
+    : applyStylePresetToPrompt(prompt, stylePresetId, ctx);
+  if (!finalPrompt) {
+    throw new Error('请先生成或输入生图提示词。');
+  }
+
+  const cleanExtra = { ...extraOptions };
+  delete cleanExtra.__singleItemPass;
+  delete cleanExtra.__batchId;
+  delete cleanExtra.__skipStyleAppend;
 
   const options = {
     prompt: finalPrompt,
+    rawSelection: String(rawSelection || '').trim(),
+    structured: structured || null,
     negativePrompt: String(negativePrompt || '').trim(),
     characterIds: Array.isArray(characterIds) ? characterIds.filter(Boolean) : [],
     aspectRatio,
@@ -642,7 +756,7 @@ export async function generateChapterIllustration(
     maxImages: limit,
     source: 'st-novel-reader',
     meta: { chapterId, chapterIndex, chapterTitle, paragraphIndex, channel: safeChannel },
-    ...extraOptions,
+    ...cleanExtra,
   };
 
   const result = await provider.generate(

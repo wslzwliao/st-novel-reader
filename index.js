@@ -33,7 +33,16 @@ import {
   getProviderInventory,
   registerImageProvider,
   removeChapterIllustration,
+  resolveActiveImageProvider,
 } from './modules/image-provider.js';
+import {
+  DEFAULT_NOVELAI_V5_SPEC,
+  buildEditablePromptOutput,
+  formatPromptForPlugin,
+  generatePromptsFromProse,
+  looksLikeRawProse,
+  parseGeneratedPromptOutput,
+} from './modules/prompt-builder.js';
 import {
   buildImportPreview,
   commitImportToChat,
@@ -128,6 +137,8 @@ const state = {
   selCharIds: new Set(),
   selAvailableChars: [],
   selOverridePrompt: '',
+  selRawProse: '',
+  selGeneratedResult: null,
 
   // Native selection bubble
   bubbleInfo: null, // { chapterIndex, paraIdx, text }
@@ -1690,14 +1701,14 @@ function populateProviderSelect(selectEl, channel = 'single') {
   if (isChapter) {
     const sameOpt = document.createElement('option');
     sameOpt.value = 'same';
-    sameOpt.textContent = '跟随单图通道';
+    sameOpt.textContent = '跟随单图插件';
     selectEl.appendChild(sameOpt);
   }
 
   const autoOpt = document.createElement('option');
   autoOpt.value = 'auto';
   const usable = providers.filter((p) => p.available && p.kind !== 'custom-slash');
-  autoOpt.textContent = usable.length ? '自动选择首个可用插件 / 命令' : '自动（当前无可用插件）';
+  autoOpt.textContent = usable.length ? '自动选择首个可用插件' : '自动（当前未检测到插件）';
   selectEl.appendChild(autoOpt);
 
   for (const p of providers) {
@@ -1706,7 +1717,14 @@ function populateProviderSelect(selectEl, channel = 'single') {
     if (!isChapter && p.id === 'custom:chapter') continue;
     const opt = document.createElement('option');
     opt.value = p.id;
-    const tag = p.kind === 'slash' ? '命令' : p.kind === 'custom-slash' ? '自定义' : 'JS';
+    const tag =
+      p.kind === 'js-api'
+        ? p.supportsPromptGen
+          ? '插件+提示词'
+          : '插件'
+        : p.kind === 'slash'
+          ? '命令兜底'
+          : '自定义命令';
     opt.textContent = `[${tag}] ${p.name}${p.available ? '' : '（待配置）'}`;
     selectEl.appendChild(opt);
   }
@@ -1765,6 +1783,24 @@ async function refreshHubProvidersUI() {
 
   if (singleCmdInp) singleCmdInp.value = reader.customSingleCommand || '';
   if (chapterCmdInp) chapterCmdInp.value = reader.customChapterCommand || '';
+
+  const genModeSel = rootEl.querySelector('#stnr-hub-prompt-gen-mode');
+  const outFmtSel = rootEl.querySelector('#stnr-hub-prompt-output-format');
+  const wrapSel = rootEl.querySelector('#stnr-hub-prompt-wrapper-mode');
+  const wrapField = rootEl.querySelector('#stnr-hub-custom-wrapper-field');
+  const wrapInp = rootEl.querySelector('#stnr-hub-custom-wrapper');
+  const maxSingleInp = rootEl.querySelector('#stnr-hub-max-single');
+  const maxChapterInp = rootEl.querySelector('#stnr-hub-max-chapter');
+  const specArea = rootEl.querySelector('#stnr-hub-prompt-spec');
+
+  if (genModeSel) genModeSel.value = reader.promptGenMode || 'auto';
+  if (outFmtSel) outFmtSel.value = reader.promptOutputFormat || 'json';
+  if (wrapSel) wrapSel.value = reader.promptWrapperMode || 'none';
+  if (wrapField) wrapField.hidden = (reader.promptWrapperMode || 'none') !== 'custom';
+  if (wrapInp) wrapInp.value = reader.customPromptWrapper || '';
+  if (maxSingleInp) maxSingleInp.value = String(reader.promptMaxImagesSingle || 1);
+  if (maxChapterInp) maxChapterInp.value = String(reader.promptMaxImagesChapter || 4);
+  if (specArea) specArea.value = reader.promptSpecText || DEFAULT_NOVELAI_V5_SPEC;
 
   const inv = getProviderInventory();
   if (datalist) {
@@ -1908,7 +1944,21 @@ export async function openSelectionModal(opts = null) {
   }
   state.selAnchorIdx = anchor;
   state.selOverridePrompt = nativeSelected;
+  state.selRawProse = nativeSelected;
+  state.selGeneratedResult = null;
   state.selCharIds = new Set(ensureExtensionSettings().reader.defaultCharacterIds || []);
+
+  const promptEl = rootEl.querySelector('#stnr-img-prompt');
+  if (promptEl) promptEl.value = '';
+  const metaEl = rootEl.querySelector('#stnr-prompt-parse-meta');
+  if (metaEl) metaEl.textContent = '尚未生成提示词：点「① 生成提示词」，或直接点下方按钮自动按规范生成并调用插件';
+  const thinkBox = rootEl.querySelector('#stnr-thinking-box');
+  const thinkText = rootEl.querySelector('#stnr-thinking-text');
+  if (thinkBox) {
+    thinkBox.hidden = true;
+    thinkBox.open = false;
+  }
+  if (thinkText) thinkText.textContent = '';
 
   buildSelectionUnits(defaultPreset, nativeSelected);
 
@@ -1932,19 +1982,23 @@ async function refreshSelectionProviderStatus() {
   const badge = rootEl.querySelector('#stnr-sel-channel-badge');
   const sel = rootEl.querySelector('#stnr-img-provider-select');
   const statusEl = rootEl.querySelector('#stnr-img-provider-status');
+  const genPromptBtn = rootEl.querySelector('#stnr-btn-gen-prompt');
   const genBtn = rootEl.querySelector('#stnr-btn-img-generate');
   const charBox = rootEl.querySelector('#stnr-sel-characters');
 
   if (badge) {
-    badge.textContent = channel === 'chapter' ? '整章/多图' : '单图通道';
+    badge.textContent = channel === 'chapter' ? '整章/多图' : '单图插件';
   }
   populateProviderSelect(sel, channel);
 
   const preferredId = sel?.value || null;
   const status = await getActiveProviderStatus(preferredId, undefined, channel);
   statusEl.textContent = status.label;
+  if (genPromptBtn) {
+    genPromptBtn.textContent = status.supportsPromptGen ? '① 让插件生成提示词' : '① 生成提示词';
+  }
   genBtn.disabled = !status.available;
-  genBtn.textContent = channel === 'chapter' ? '整章生成配图（多图）' : '生成单张配图';
+  genBtn.textContent = channel === 'chapter' ? '② 调用插件整章出图' : '② 调用插件生成配图';
 
   state.selAvailableChars = await getActiveProviderCharacters(preferredId, undefined, channel);
   renderCharacterChips(charBox, state.selAvailableChars, state.selCharIds);
@@ -2037,9 +2091,9 @@ function renderSelectionUnits(overridePrompt = '') {
   });
 
   const chosen = overridePrompt || getSelectedExcerptText();
+  state.selRawProse = chosen;
   rootEl.querySelector('#stnr-select-summary').textContent =
-    `点击段落扩展或缩小范围 · 已选 ${chosen.length} 字`;
-  rootEl.querySelector('#stnr-img-prompt').value = chosen;
+    `点击段落可扩展或缩小 · 已选正文 ${chosen.length} 字`;
 }
 
 function closeSelectionModal() {
@@ -2285,6 +2339,43 @@ function bindEvents() {
   el.querySelector('#stnr-hub-custom-chapter-cmd').addEventListener('change', (e) => {
     updateReaderSettings({ customChapterCommand: e.target.value.trim() });
     refreshHubProvidersUI();
+  });
+
+  // Hub prompt-generation & NovelAI V5 spec controls
+  el.querySelector('#stnr-hub-prompt-gen-mode')?.addEventListener('change', (e) => {
+    updateReaderSettings({ promptGenMode: e.target.value });
+  });
+  el.querySelector('#stnr-hub-prompt-output-format')?.addEventListener('change', (e) => {
+    updateReaderSettings({ promptOutputFormat: e.target.value });
+  });
+  el.querySelector('#stnr-hub-prompt-wrapper-mode')?.addEventListener('change', (e) => {
+    const mode = e.target.value;
+    updateReaderSettings({ promptWrapperMode: mode });
+    const wrapField = el.querySelector('#stnr-hub-custom-wrapper-field');
+    if (wrapField) wrapField.hidden = mode !== 'custom';
+  });
+  el.querySelector('#stnr-hub-custom-wrapper')?.addEventListener('change', (e) => {
+    updateReaderSettings({ customPromptWrapper: e.target.value.trim() });
+  });
+  el.querySelector('#stnr-hub-max-single')?.addEventListener('change', (e) => {
+    const n = Math.max(1, Math.min(8, Number(e.target.value) || 1));
+    e.target.value = String(n);
+    updateReaderSettings({ promptMaxImagesSingle: n });
+  });
+  el.querySelector('#stnr-hub-max-chapter')?.addEventListener('change', (e) => {
+    const n = Math.max(1, Math.min(12, Number(e.target.value) || 4));
+    e.target.value = String(n);
+    updateReaderSettings({ promptMaxImagesChapter: n });
+  });
+  el.querySelector('#stnr-hub-prompt-spec')?.addEventListener('change', (e) => {
+    const val = e.target.value.trim();
+    updateReaderSettings({ promptSpecText: val === DEFAULT_NOVELAI_V5_SPEC.trim() ? '' : val });
+  });
+  el.querySelector('#stnr-hub-reset-spec')?.addEventListener('click', () => {
+    updateReaderSettings({ promptSpecText: '' });
+    const specArea = el.querySelector('#stnr-hub-prompt-spec');
+    if (specArea) specArea.value = DEFAULT_NOVELAI_V5_SPEC;
+    showToast('已恢复默认 NovelAI 4.5/V5 规范与思考清单');
   });
 
   // Style presets CRUD
@@ -2612,10 +2703,10 @@ function bindEvents() {
   });
 
   el.querySelector('#stnr-sel-copy').addEventListener('click', async () => {
-    const text = el.querySelector('#stnr-img-prompt').value;
+    const text = el.querySelector('#stnr-img-prompt').value.trim() || state.selRawProse || getSelectedExcerptText();
     try {
       await navigator.clipboard.writeText(text);
-      showToast('已复制选中正文');
+      showToast(el.querySelector('#stnr-img-prompt').value.trim() ? '已复制提示词' : '已复制选中正文');
     } catch {
       showToast('复制失败，请手动复制');
     }
@@ -2629,37 +2720,201 @@ function bindEvents() {
       chapterTitle: ch.title,
       scrollTop: scrollVp.scrollTop,
       scrollRatio: 0,
-      excerpt: el.querySelector('#stnr-img-prompt').value.slice(0, 100),
+      excerpt: (state.selRawProse || getSelectedExcerptText() || '').slice(0, 100),
     });
     updateBookmarkCount();
     showToast('已为选中段落添加书签');
   });
 
+  // Step 1: Turn selected prose into structured prompts (via plugin or SillyTavern LLM)
+  const getNearbyContextText = () => {
+    const ch = state.chapters[state.selChapterIndex];
+    if (!ch) return '';
+    const min = Math.min(state.selStart, state.selEnd);
+    const firstParaIdx = state.selUnits[min]?.paraIdx ?? 0;
+    if (firstParaIdx <= 0) return '';
+    const lines = String(ch.content ?? '').split(/\r?\n/);
+    return lines
+      .slice(Math.max(0, firstParaIdx - 8), firstParaIdx)
+      .filter((l) => l.trim().length > 0)
+      .join('\n');
+  };
+
+  const getSelectedCharNames = () => {
+    const names = [];
+    for (const ch of state.selAvailableChars || []) {
+      const id = String(ch.id || ch.name || '');
+      if (state.selCharIds.has(id)) names.push(ch.name || ch.title || id);
+    }
+    return names;
+  };
+
+  const runPromptGenerationStep = async () => {
+    const ch = state.chapters[state.selChapterIndex];
+    if (!ch) throw new Error('未找到当前章节。');
+    const prose = (state.selRawProse || getSelectedExcerptText() || '').trim();
+    if (!prose) throw new Error('请先选择要配图的正文段落。');
+
+    const reader = ensureExtensionSettings().reader;
+    const channel = getCurrentSelectionChannel();
+    const providerId = el.querySelector('#stnr-img-provider-select').value;
+    const provider = resolveActiveImageProvider(providerId, undefined, channel);
+    const stylePresetId = el.querySelector('#stnr-style-preset-select').value;
+    const characterIds = Array.from(state.selCharIds);
+    const characterNames = getSelectedCharNames();
+
+    const genPromptBtn = el.querySelector('#stnr-btn-gen-prompt');
+    const msgEl = el.querySelector('#stnr-img-msg');
+    const metaEl = el.querySelector('#stnr-prompt-parse-meta');
+    const promptEl = el.querySelector('#stnr-img-prompt');
+    const thinkBox = el.querySelector('#stnr-thinking-box');
+    const thinkText = el.querySelector('#stnr-thinking-text');
+
+    if (genPromptBtn) genPromptBtn.disabled = true;
+    msgEl.textContent =
+      provider?.supportsPromptGen && reader.promptGenMode !== 'st-llm'
+        ? `正在将正文交给 ${provider.name} 生成提示词…`
+        : '正在按书写规范生成提示词…';
+
+    try {
+      const res = await generatePromptsFromProse({
+        prose,
+        chapterTitle: ch.title,
+        contextText: getNearbyContextText(),
+        provider,
+        stylePresetId,
+        characterIds,
+        characterNames,
+        channel,
+      });
+
+      state.selGeneratedResult = res;
+      promptEl.value = res.formattedText || buildEditablePromptOutput(res, reader);
+
+      const summaryParts = res.images.map((it, idx) => {
+        const label = it.position || `图${idx + 1}`;
+        const ori = it.size === 'landscape' ? '横' : '竖';
+        const chars = it.characters?.length ? `${it.characters.length}人` : '景';
+        return `${label}(${ori}/${chars})`;
+      });
+      const srcLabel = res.source === 'plugin' ? `由 ${res.providerName} 生成` : '由酒馆模型生成';
+      metaEl.textContent = `${srcLabel} · 已解析 ${res.images.length} 张：${summaryParts.join(' · ')}`;
+
+      if (thinkBox && thinkText) {
+        if (reader.showThinkingPreview !== false && res.thinking) {
+          thinkText.textContent = res.thinking;
+          thinkBox.hidden = false;
+        } else {
+          thinkText.textContent = '';
+          thinkBox.hidden = true;
+        }
+      }
+
+      msgEl.textContent = '提示词已生成，可直接微调后点「② 调用插件生成配图」。';
+      return res;
+    } finally {
+      if (genPromptBtn) genPromptBtn.disabled = false;
+    }
+  };
+
+  el.querySelector('#stnr-btn-gen-prompt')?.addEventListener('click', async () => {
+    const msgEl = el.querySelector('#stnr-img-msg');
+    try {
+      await runPromptGenerationStep();
+    } catch (err) {
+      msgEl.textContent = `生成提示词失败：${err?.message || String(err)}`;
+    }
+  });
+
+  // Step 2: Hand generated prompts (auto-running Step 1 if still empty/raw prose) to selected image plugin
   el.querySelector('#stnr-btn-img-generate').addEventListener('click', async () => {
     const ch = state.chapters[state.selChapterIndex];
     if (!ch) return;
+    const reader = ensureExtensionSettings().reader;
     const msgEl = el.querySelector('#stnr-img-msg');
-    const prompt = el.querySelector('#stnr-img-prompt').value.trim();
+    const promptEl = el.querySelector('#stnr-img-prompt');
     const providerId = el.querySelector('#stnr-img-provider-select').value;
     const stylePresetId = el.querySelector('#stnr-style-preset-select').value;
     const useBg = el.querySelector('#stnr-sel-bg-mode').checked;
     const min = Math.min(state.selStart, state.selEnd);
-    const anchorParaIdx = state.selUnits[min]?.paraIdx ?? state.selAnchorIdx;
+    const defaultAnchorParaIdx = state.selUnits[min]?.paraIdx ?? state.selAnchorIdx;
     const characterIds = Array.from(state.selCharIds);
-
     const channel = getCurrentSelectionChannel();
+    const rawProse = (state.selRawProse || getSelectedExcerptText() || '').trim();
+
+    let promptText = promptEl.value.trim();
+    let parsedResult = null;
+    const btn = el.querySelector('#stnr-btn-img-generate');
+
+    // Auto-generate prompt first if textarea is empty or user pasted raw prose directly
+    if ((!promptText || looksLikeRawProse(promptText)) && reader.autoGeneratePromptOnClick !== false) {
+      btn.disabled = true;
+      try {
+        parsedResult = await runPromptGenerationStep();
+        promptText = promptEl.value.trim();
+      } catch (err) {
+        msgEl.textContent = `自动生成提示词失败：${err?.message || String(err)}`;
+        btn.disabled = false;
+        return;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    if (!promptText) {
+      msgEl.textContent = '请先点「① 生成提示词」或在提示词框中输入内容。';
+      return;
+    }
+
+    // Re-parse current textarea so user edits to JSON/tags/wrapper are honored
+    const reparsed = parseGeneratedPromptOutput(promptText, state.selGeneratedResult?.paragraphMap || []);
+    const activeImages = reparsed.images.length ? reparsed.images : parsedResult?.images || [];
+    const outputFormat = reader.promptOutputFormat || 'json';
+    const wrapperMode = reader.promptWrapperMode || 'none';
+    const customWrapper = reader.customPromptWrapper || '';
+
+    const resolveParaAnchor = (item) => {
+      if (item?.matchedParagraph?.localLineIndex !== undefined) {
+        const unit = state.selUnits[min + item.matchedParagraph.localLineIndex];
+        if (unit && typeof unit.paraIdx === 'number') return unit.paraIdx;
+      }
+      return defaultAnchorParaIdx;
+    };
+
+    const isJsonOutput = outputFormat === 'json' && wrapperMode === 'none';
+    const promptItems =
+      activeImages.length > 1
+        ? activeImages.map((item) => ({
+            paragraphIndex: resolveParaAnchor(item),
+            rawSelection: item.matchedParagraph?.text || rawProse,
+            prompt: formatPromptForPlugin(item, { outputFormat, wrapperMode, customWrapper, stylePresetId }),
+            aspectRatio: item.aspectRatio || '3:4',
+            structured: item.structured || null,
+            skipStyleAppend: outputFormat === 'json' || wrapperMode !== 'none',
+          }))
+        : null;
+
+    const primaryItem = activeImages[0] || null;
     const jobParams = {
       chapterId: ch.chapterId,
       chapterIndex: state.selChapterIndex,
       chapterTitle: ch.title,
-      paragraphIndex: anchorParaIdx,
-      rawSelection: getSelectedExcerptText() || prompt,
-      prompt,
+      paragraphIndex: primaryItem ? resolveParaAnchor(primaryItem) : defaultAnchorParaIdx,
+      rawSelection: rawProse || promptText,
+      prompt: primaryItem && !promptItems && reparsed.parsedAs === 'json'
+        ? formatPromptForPlugin(primaryItem, { outputFormat, wrapperMode, customWrapper, stylePresetId })
+        : promptText,
+      aspectRatio: primaryItem?.aspectRatio || '3:4',
+      structured: primaryItem?.structured || null,
+      promptItems,
       characterIds,
-      stylePresetId,
+      stylePresetId: isJsonOutput || wrapperMode !== 'none' ? 'none' : stylePresetId,
       providerId,
       channel,
-      maxImages: channel === 'chapter' ? 8 : 1,
+      maxImages: promptItems ? promptItems.length : channel === 'chapter' ? Number(reader.promptMaxImagesChapter || 4) : 1,
+      extraOptions: {
+        __skipStyleAppend: outputFormat === 'json' || wrapperMode !== 'none',
+      },
     };
 
     if (useBg) {
@@ -2668,7 +2923,7 @@ function bindEvents() {
           updatePendingBadge();
           await afterIllustrationChanged(ch.chapterId);
           const cnt = res?.count || 1;
-          showToast(cnt > 1 ? `后台整章配图完成，共保存 ${cnt} 张` : '后台配图完成，已挂至对应段落');
+          showToast(cnt > 1 ? `后台配图完成，共保存 ${cnt} 张` : '后台配图完成，已挂至对应段落');
         },
         onError: (err) => {
           updatePendingBadge();
@@ -2681,9 +2936,8 @@ function bindEvents() {
       return;
     }
 
-    const btn = el.querySelector('#stnr-btn-img-generate');
     btn.disabled = true;
-    msgEl.textContent = channel === 'chapter' ? '正在调用整章/多图通道…' : '正在调用单图通道…';
+    msgEl.textContent = promptItems ? `正在调用插件生成 ${promptItems.length} 张配图…` : '正在调用所选插件出图…';
     try {
       const res = await generateChapterIllustration(jobParams, {
         onProgress: (info) => {
