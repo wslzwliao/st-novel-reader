@@ -1,0 +1,14 @@
+{
+  "display_name": "ST Novel Reader",
+  "loading_order": 120,
+  "requires": [],
+  "optional": [],
+  "dependencies": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "st-novel-reader contributors",
+  "version": "1.0.0",
+  "homePage": "https://github.com/wslzwliao/st-novel-reader",
+  "auto_update": true,
+  "minimum_client_version": "1.12.0"
+}

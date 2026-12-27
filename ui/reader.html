@@ -1,0 +1,235 @@
+<div id="stnr-root" class="stnr-root" hidden role="dialog" aria-modal="true" aria-label="ST Novel Reader 小说阅读器">
+  <div class="stnr-shell">
+    <!-- Top minimal bar -->
+    <header class="stnr-topbar">
+      <div class="stnr-topbar-left">
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-toggle-toc" title="章节目录" aria-label="章节目录">目录</button>
+        <span class="stnr-book-title" id="stnr-book-title">未加载书籍</span>
+      </div>
+      <div class="stnr-topbar-center" id="stnr-current-chapter-indicator">第 0 / 0 章</div>
+      <div class="stnr-topbar-right">
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-import" title="导入 TXT 小说">导入</button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-add-bookmark" title="添加书签">书签</button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-open-bookmarks" title="书签列表">列表</button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-open-illustrate" title="章节配图（柏宝绘）">配图</button>
+        <button type="button" class="stnr-icon-btn" id="stnr-btn-toggle-settings" title="阅读设置">设置</button>
+        <div id="stnr-ext-actions" class="stnr-ext-actions"></div>
+        <button type="button" class="stnr-icon-btn stnr-btn-close" id="stnr-btn-close" title="关闭阅读器">关闭</button>
+      </div>
+    </header>
+
+    <!-- Main workspace -->
+    <div class="stnr-workspace">
+      <!-- Left TOC Drawer -->
+      <aside class="stnr-sidebar stnr-sidebar-left" id="stnr-toc-drawer" aria-label="章节目录">
+        <div class="stnr-sidebar-header">
+          <h2 class="stnr-sidebar-title">章节目录</h2>
+          <button type="button" class="stnr-text-btn" id="stnr-btn-close-toc">收起</button>
+        </div>
+        <div class="stnr-toc-search-wrap">
+          <input type="search" id="stnr-toc-search" class="stnr-input" placeholder="筛选章节标题…" />
+        </div>
+        <div class="stnr-toc-jump">
+          <input type="number" id="stnr-jump-input" class="stnr-input" min="1" placeholder="章节序号" />
+          <button type="button" class="stnr-btn" id="stnr-btn-jump">跳转</button>
+        </div>
+        <div class="stnr-toc-list" id="stnr-toc-list"></div>
+      </aside>
+
+      <!-- Center Reading Canvas -->
+      <main class="stnr-main" id="stnr-scroll-viewport">
+        <article class="stnr-article" id="stnr-article">
+          <header class="stnr-chapter-header" id="stnr-chapter-header">
+            <div class="stnr-chapter-meta" id="stnr-chapter-meta"></div>
+            <h1 class="stnr-chapter-title" id="stnr-chapter-title"></h1>
+          </header>
+
+          <!-- Optional Chapter Illustrations (from ST-BaiBai-Image metadata) -->
+          <section class="stnr-illustrations" id="stnr-illustrations" hidden></section>
+
+          <!-- Verbatim chapter body rendered with textContent only -->
+          <div class="stnr-content" id="stnr-chapter-content"></div>
+
+          <!-- Empty state -->
+          <div class="stnr-empty-state" id="stnr-empty-state" hidden>
+            <h2>当前聊天记录中暂无小说章节</h2>
+            <p>一本书对应一个专门的 SillyTavern 角色聊天。点击下方按钮导入本地 TXT 文件，阅读器会自动识别章节并将正文完整写入聊天记录。</p>
+            <button type="button" class="stnr-btn stnr-btn-primary" id="stnr-btn-empty-import">导入本地 TXT 小说</button>
+          </div>
+
+          <!-- Bottom chapter navigation -->
+          <footer class="stnr-chapter-nav" id="stnr-chapter-nav">
+            <button type="button" class="stnr-btn" id="stnr-btn-prev">上一章</button>
+            <span class="stnr-progress-text" id="stnr-progress-text">0%</span>
+            <button type="button" class="stnr-btn" id="stnr-btn-next">下一章</button>
+          </footer>
+        </article>
+      </main>
+
+      <!-- Right Drawer (Settings / Bookmarks / Illustrations) -->
+      <aside class="stnr-sidebar stnr-sidebar-right" id="stnr-right-drawer" hidden aria-label="侧边面板">
+        <div class="stnr-sidebar-header">
+          <h2 class="stnr-sidebar-title" id="stnr-right-title">阅读设置</h2>
+          <button type="button" class="stnr-text-btn" id="stnr-btn-close-right">收起</button>
+        </div>
+
+        <!-- Settings pane -->
+        <div class="stnr-drawer-body" id="stnr-pane-settings">
+          <div class="stnr-field">
+            <label>阅读主题</label>
+            <div class="stnr-theme-grid" id="stnr-theme-buttons">
+              <button type="button" class="stnr-theme-chip" data-theme="paper">暖纸</button>
+              <button type="button" class="stnr-theme-chip" data-theme="light">纯白</button>
+              <button type="button" class="stnr-theme-chip" data-theme="sepia">羊皮</button>
+              <button type="button" class="stnr-theme-chip" data-theme="sage">护眼</button>
+              <button type="button" class="stnr-theme-chip" data-theme="night">夜间</button>
+            </div>
+          </div>
+
+          <div class="stnr-field">
+            <label for="stnr-set-font">字体</label>
+            <select id="stnr-set-font" class="stnr-input">
+              <option value="serif-cn">宋体 / 衬线（推荐阅读）</option>
+              <option value="sans-cn">黑体 / 无衬线</option>
+              <option value="system">系统默认字体</option>
+              <option value="mono">等宽字体</option>
+            </select>
+          </div>
+
+          <div class="stnr-field">
+            <label for="stnr-set-font-size">字号 <span id="stnr-val-font-size">18px</span></label>
+            <input type="range" id="stnr-set-font-size" min="14" max="30" step="1" />
+          </div>
+
+          <div class="stnr-field">
+            <label for="stnr-set-line-height">行间距 <span id="stnr-val-line-height">1.9</span></label>
+            <input type="range" id="stnr-set-line-height" min="1.3" max="2.6" step="0.1" />
+          </div>
+
+          <div class="stnr-field">
+            <label for="stnr-set-para-gap">段落间距 <span id="stnr-val-para-gap">16px</span></label>
+            <input type="range" id="stnr-set-para-gap" min="4" max="36" step="2" />
+          </div>
+
+          <div class="stnr-field">
+            <label for="stnr-set-width">阅读宽度 <span id="stnr-val-width">740px</span></label>
+            <input type="range" id="stnr-set-width" min="520" max="1120" step="20" />
+          </div>
+
+          <div class="stnr-field-row">
+            <label for="stnr-set-custom-colors">使用自定义背景/文字色</label>
+            <input type="checkbox" id="stnr-set-custom-colors" />
+          </div>
+
+          <div class="stnr-color-pair">
+            <label>背景色 <input type="color" id="stnr-set-bg" value="#f6f2ea" /></label>
+            <label>文字色 <input type="color" id="stnr-set-text" value="#24201b" /></label>
+          </div>
+
+          <div class="stnr-field-row">
+            <label for="stnr-set-indent">段首缩进两字符</label>
+            <input type="checkbox" id="stnr-set-indent" />
+          </div>
+
+          <div class="stnr-field-row">
+            <label for="stnr-set-show-illustrate">正文显示章节配图</label>
+            <input type="checkbox" id="stnr-set-show-illustrate" />
+          </div>
+        </div>
+
+        <!-- Bookmarks pane -->
+        <div class="stnr-drawer-body" id="stnr-pane-bookmarks" hidden>
+          <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-block" id="stnr-btn-pane-add-bm">在当前位置添加书签</button>
+          <div class="stnr-bookmark-list" id="stnr-bookmark-list"></div>
+        </div>
+
+        <!-- ST-BaiBai-Image pane -->
+        <div class="stnr-drawer-body" id="stnr-pane-illustrate" hidden>
+          <div class="stnr-integration-card">
+            <div class="stnr-integration-title">柏宝绘 (ST-BaiBai-Image)</div>
+            <div class="stnr-integration-status" id="stnr-baibai-status">检测中…</div>
+          </div>
+          <div class="stnr-field">
+            <label for="stnr-baibai-prompt">场景提示词</label>
+            <textarea id="stnr-baibai-prompt" class="stnr-input" rows="4" placeholder="可基于当前章节内容编写场景描述…"></textarea>
+          </div>
+          <div class="stnr-field">
+            <label for="stnr-baibai-character">角色参考（可选）</label>
+            <select id="stnr-baibai-character" class="stnr-input">
+              <option value="">不指定角色</option>
+            </select>
+          </div>
+          <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-block" id="stnr-btn-baibai-generate">为当前章节生成配图</button>
+          <div class="stnr-integration-msg" id="stnr-baibai-msg"></div>
+          <div class="stnr-illustrate-gallery" id="stnr-baibai-gallery"></div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Thin reading progress line -->
+    <div class="stnr-progress-bar"><div class="stnr-progress-fill" id="stnr-progress-fill"></div></div>
+  </div>
+
+  <!-- TXT Import Modal -->
+  <div class="stnr-modal-backdrop" id="stnr-import-modal" hidden>
+    <div class="stnr-modal" role="dialog" aria-label="导入 TXT 小说">
+      <div class="stnr-modal-header">
+        <h2>导入本地 TXT 小说</h2>
+        <button type="button" class="stnr-text-btn" id="stnr-import-close">关闭</button>
+      </div>
+      <div class="stnr-modal-body">
+        <div class="stnr-import-controls">
+          <input type="file" id="stnr-import-file" accept=".txt,text/plain" />
+          <select id="stnr-import-encoding" class="stnr-input">
+            <option value="auto">编码：自动检测</option>
+            <option value="utf-8">UTF-8</option>
+            <option value="gb18030">GB18030</option>
+            <option value="gbk">GBK</option>
+            <option value="big5">Big5</option>
+            <option value="utf-16le">UTF-16LE</option>
+          </select>
+        </div>
+
+        <div class="stnr-import-meta">
+          <input type="text" id="stnr-import-book-title" class="stnr-input" placeholder="书名（默认取文件名）" />
+          <input type="text" id="stnr-import-regex" class="stnr-input" placeholder="可选：自定义章节标题正则（留空使用内置规则）" />
+          <button type="button" class="stnr-btn" id="stnr-import-reparse">重新识别</button>
+        </div>
+
+        <div class="stnr-import-summary" id="stnr-import-summary">请选择本地 TXT 文件进行章节识别预览。</div>
+        <div class="stnr-import-preview" id="stnr-import-preview"></div>
+        <div class="stnr-split-editor" id="stnr-split-editor" hidden>
+          <div class="stnr-split-editor-head">
+            <span id="stnr-split-editor-label">手动调整分割位置</span>
+            <button type="button" class="stnr-text-btn" id="stnr-split-cancel">取消</button>
+          </div>
+          <p class="stnr-integration-status">在下方正文中点击或移动光标至想拆分的位置，填写新章节标题后确认拆分。</p>
+          <input type="text" id="stnr-split-new-title" class="stnr-input" placeholder="拆分后的新章节标题（留空则自动推断）" />
+          <textarea id="stnr-split-textarea" class="stnr-input stnr-split-textarea" rows="8" readonly></textarea>
+          <div class="stnr-split-editor-foot">
+            <span id="stnr-split-offset-label">光标位置：0</span>
+            <button type="button" class="stnr-btn stnr-btn-primary" id="stnr-split-apply">在此处拆分章节</button>
+          </div>
+        </div>
+        <div class="stnr-import-progress" id="stnr-import-progress" hidden>
+          <div class="stnr-import-progress-text" id="stnr-import-progress-text">准备导入…</div>
+          <div class="stnr-progress-bar"><div class="stnr-progress-fill" id="stnr-import-progress-fill"></div></div>
+        </div>
+        <div class="stnr-import-error" id="stnr-import-error" hidden></div>
+      </div>
+      <div class="stnr-modal-footer">
+        <label class="stnr-checkbox-inline">
+          <input type="checkbox" id="stnr-import-skip-dups" checked />
+          跳过重复章节
+        </label>
+        <div class="stnr-modal-footer-actions">
+          <button type="button" class="stnr-btn" id="stnr-import-cancel">取消</button>
+          <button type="button" class="stnr-btn stnr-btn-primary" id="stnr-import-confirm" disabled>确认导入到当前聊天</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast feedback -->
+  <div class="stnr-toast" id="stnr-toast" hidden></div>
+</div>
