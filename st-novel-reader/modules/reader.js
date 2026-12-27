@@ -149,13 +149,14 @@ export function extractChaptersFromChat(ctx = getSTContext()) {
  */
 export function applyReaderThemeVariables(rootEl, readerSettings) {
   if (!rootEl || !readerSettings) return;
-  const preset = THEME_PRESETS[readerSettings.theme] || THEME_PRESETS.paper;
+  const preset = THEME_PRESETS[readerSettings.theme] || THEME_PRESETS.parchment || THEME_PRESETS.paper;
   const bg = readerSettings.useCustomColors ? readerSettings.customBg : preset.bg;
   const text = readerSettings.useCustomColors ? readerSettings.customText : preset.text;
-  const isDark = readerSettings.theme === 'night';
+  const isDark = Boolean(preset.dark);
 
   const fontMap = {
     'serif-cn': '"Source Serif 4", "Noto Serif SC", "Songti SC", "STSong", Georgia, serif',
+    'kai-cn': '"LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", "DFKai-SB", Georgia, serif',
     'sans-cn': '"Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
     system: 'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
     mono: '"IBM Plex Mono", "JetBrains Mono", ui-monospace, monospace',
@@ -173,6 +174,7 @@ export function applyReaderThemeVariables(rootEl, readerSettings) {
   rootEl.style.setProperty('--stnr-line-height', String(Number(readerSettings.lineHeight) || 1.9));
   rootEl.style.setProperty('--stnr-para-gap', `${Number(readerSettings.paragraphSpacing) ?? 16}px`);
   rootEl.style.setProperty('--stnr-content-width', `${Number(readerSettings.contentWidth) || 740}px`);
+  rootEl.style.setProperty('--stnr-h-pad', `${Number(readerSettings.horizontalPadding) || 24}px`);
   rootEl.style.setProperty('--stnr-indent', readerSettings.textIndent ? '2em' : '0');
 }
 

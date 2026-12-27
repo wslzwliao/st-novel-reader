@@ -1,5 +1,5 @@
 /**
- * st-novel-reader — SillyTavern Third-Party UI Extension Entry Point
+ * st-novel-reader v1.1.0 — Authentic yuedu-inspired SillyTavern Novel Reader Extension
  * Target path: public/scripts/extensions/third-party/st-novel-reader/index.js
  * Minimum SillyTavern version: 1.12.0
  */
@@ -12,9 +12,9 @@ import {
   splitChapterAtOffset,
 } from './modules/chapter-parser.js';
 import {
-  buildPromptSuggestion,
   createBaiBaiAdapter,
   generateChapterIllustration,
+  getAllBookIllustrations,
   getBaiBaiBackendStatus,
   getBaiBaiCharacters,
   getChapterIllustrations,
@@ -39,7 +39,6 @@ import {
 import {
   applyReaderThemeVariables,
   extractChaptersFromChat,
-  getVisibleExcerpt,
   renderChapterTextSafely,
   scheduleProgressSave,
 } from './modules/reader.js';
@@ -57,20 +56,47 @@ const EXTENSION_BASE_URL = new URL('.', import.meta.url).href;
 
 const state = {
   isOpen: false,
+  menuVisible: false,
   chapters: [],
   currentIndex: 0,
+  currentParagraphs: [], // non-empty paragraph strings for active chapter
   tocFilter: '',
-  activeRightPane: null, // 'settings' | 'bookmarks' | 'illustrate' | null
-  importSession: null, // { fileName, suggestedTitle, bytes, text, encoding, sourceHash, chapters }
+  activeDrawer: null, // 'toc' | 'settings' | 'gallery' | 'bookmarks' | null
+  chapterIllustrations: [],
+  bookIllustrations: [],
+  collapsedParas: new Set(),
+
+  // Pagination (slide mode)
+  pageIndex: 0,
+  totalPages: 1,
+  pageWidth: 0,
+  pendingLastPage: false,
+
+  // Touch / click detection (yuedu pattern: single tap = menu/flip, dblclick/dbltap = select)
+  lastTap: null,
+  singleTapTimer: null,
+  touchStart: null,
+
+  // Paragraph selection modal ("选取正文")
+  selAnchorIdx: 0,
+  selUnits: [], // { paraIdx, text }
+  selStart: 0,
+  selEnd: 0,
+  selPreset: 'context',
+
+  // Lightbox
+  lightboxItem: null,
+
+  // TXT import modal
+  importSession: null,
   splitTargetIndex: null,
-  lastPromptChapterId: null,
   toastTimer: null,
 };
 
 let rootEl = null;
 
 /* -------------------------------------------------------------------------- */
-/* Template mounting & initialization                                         */
+/* DOM mounting                                                               */
 /* -------------------------------------------------------------------------- */
 
 async function ensureReaderDom() {
@@ -82,28 +108,21 @@ async function ensureReaderDom() {
     return rootEl;
   }
 
-  const htmlRes = await fetch(`${EXTENSION_BASE_URL}ui/reader.html`);
-  if (!htmlRes.ok) {
-    throw new Error(`无法加载阅读器界面模板 (${htmlRes.status})`);
-  }
-  const htmlText = await htmlRes.text();
-  const wrapper = document.createElement('div');
-  wrapper.innerHTML = htmlText;
-  rootEl = wrapper.firstElementChild;
+  const res = await fetch(`${EXTENSION_BASE_URL}ui/reader.html`);
+  if (!res.ok) throw new Error(`无法加载阅读器界面模板 (${res.status})`);
+  const html = await res.text();
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  rootEl = tmp.firstElementChild;
   document.body.appendChild(rootEl);
 
-  bindReaderEvents(rootEl);
-  if (window.innerWidth <= 820) {
-    const toc = rootEl.querySelector('#stnr-toc-drawer');
-    if (toc) toc.hidden = true;
-  }
+  bindEvents(rootEl);
   return rootEl;
 }
 
 function mountFloatingEntry() {
   if (document.getElementById('stnr-floating-entry')) return;
-  const ctx = getSTContext();
-  const settings = ensureExtensionSettings(ctx);
+  const settings = ensureExtensionSettings();
   const btn = document.createElement('button');
   btn.id = 'stnr-floating-entry';
   btn.type = 'button';
@@ -117,7 +136,7 @@ function mountFloatingEntry() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Core UI actions                                                            */
+/* Core open / close / chapter lifecycle                                      */
 /* -------------------------------------------------------------------------- */
 
 export async function openReader() {
@@ -126,12 +145,14 @@ export async function openReader() {
   const settings = ensureExtensionSettings(ctx);
 
   state.isOpen = true;
+  state.menuVisible = false;
   rootEl.hidden = false;
+  rootEl.classList.remove('is-menu-open');
   applyReaderThemeVariables(rootEl, settings.reader);
-  syncSettingsControls(settings.reader);
+  syncSettingsUI(settings.reader);
   refreshExternalToolbarActions();
 
-  reloadChaptersAndRestore(ctx);
+  await reloadBookAndRestore(ctx);
   emit('reader:opened', {
     bookMeta: ensureBookMetadata(ctx),
     chapterCount: state.chapters.length,
@@ -141,22 +162,38 @@ export async function openReader() {
 export function closeReader() {
   if (!rootEl) return;
   state.isOpen = false;
+  setMenuVisible(false);
+  closeDrawer();
   rootEl.hidden = true;
   emit('reader:closed', {});
 }
 
-function reloadChaptersAndRestore(ctx = getSTContext()) {
+function setMenuVisible(visible) {
+  state.menuVisible = Boolean(visible);
+  if (!rootEl) return;
+  rootEl.classList.toggle('is-menu-open', state.menuVisible);
+  rootEl.querySelector('#stnr-overlay-top').setAttribute('aria-hidden', String(!state.menuVisible));
+  rootEl.querySelector('#stnr-overlay-bottom').setAttribute('aria-hidden', String(!state.menuVisible));
+}
+
+async function reloadBookAndRestore(ctx = getSTContext()) {
   const settings = ensureExtensionSettings(ctx);
   const bookMeta = ensureBookMetadata(ctx);
   state.chapters = extractChaptersFromChat(ctx);
+  state.bookIllustrations = await getAllBookIllustrations(ctx);
 
-  const titleEl = rootEl.querySelector('#stnr-book-title');
-  if (titleEl) titleEl.textContent = bookMeta.title || '未命名书籍';
+  rootEl.querySelector('#stnr-book-title').textContent = bookMeta.title || '未命名书籍';
+  rootEl.querySelector('#stnr-gallery-btn-label').textContent =
+    `图库 (${state.bookIllustrations.filter((i) => i.dataUrl).length})`;
+  updateBookmarkCount();
 
   if (state.chapters.length === 0) {
-    renderEmptyState();
-    renderToc();
-    renderBookmarksPane();
+    rootEl.querySelector('#stnr-scroll-viewport').hidden = true;
+    rootEl.querySelector('#stnr-slide-viewport').hidden = true;
+    rootEl.querySelector('#stnr-empty-state').hidden = false;
+    rootEl.querySelector('#stnr-status-title').textContent = '';
+    rootEl.querySelector('#stnr-status-progress').textContent = '0 / 0 章';
+    rootEl.querySelector('#stnr-current-chapter-indicator').textContent = '0 / 0 章';
     return;
   }
 
@@ -172,63 +209,63 @@ function reloadChaptersAndRestore(ctx = getSTContext()) {
     restoreScrollTop = Number(bookMeta.progress.scrollTop) || 0;
   }
 
-  showChapter(targetIdx, { scrollTop: restoreScrollTop });
-  renderToc();
-  renderBookmarksPane();
+  await showChapter(targetIdx, { scrollTop: restoreScrollTop });
 }
 
-function renderEmptyState() {
-  rootEl.querySelector('#stnr-chapter-header').hidden = true;
-  rootEl.querySelector('#stnr-chapter-content').hidden = true;
-  rootEl.querySelector('#stnr-illustrations').hidden = true;
-  rootEl.querySelector('#stnr-chapter-nav').hidden = true;
-  rootEl.querySelector('#stnr-empty-state').hidden = false;
-  rootEl.querySelector('#stnr-current-chapter-indicator').textContent = '0 / 0 章';
-  rootEl.querySelector('#stnr-progress-fill').style.width = '0%';
-}
-
-export function showChapter(index, { scrollTop = 0, scrollRatio = null } = {}) {
+export async function showChapter(index, { scrollTop = 0, scrollRatio = null, paragraphIndex = null, goToEnd = false } = {}) {
   if (!rootEl || state.chapters.length === 0) return;
+  const ctx = getSTContext();
+  const settings = ensureExtensionSettings(ctx);
   const clamped = Math.max(0, Math.min(state.chapters.length - 1, index));
   state.currentIndex = clamped;
+  state.pendingLastPage = Boolean(goToEnd);
+
   const chapter = state.chapters[clamped];
-  const ctx = getSTContext();
-  const bookMeta = ensureBookMetadata(ctx);
+  state.currentParagraphs = splitParagraphLines(chapter.content);
+  state.chapterIllustrations = (await getChapterIllustrations(chapter.chapterId, ctx)).filter((i) => Boolean(i.dataUrl));
 
   rootEl.querySelector('#stnr-empty-state').hidden = true;
-  rootEl.querySelector('#stnr-chapter-header').hidden = false;
-  rootEl.querySelector('#stnr-chapter-content').hidden = false;
-  rootEl.querySelector('#stnr-chapter-nav').hidden = false;
-
-  rootEl.querySelector('#stnr-chapter-title').textContent = chapter.title;
-  const sourceLabel =
-    chapter.recoveredFrom === 'extra'
-      ? 'message.extra'
-      : chapter.recoveredFrom === 'recoveryIndex'
-        ? '恢复索引'
-        : '兼容标记';
-  rootEl.querySelector('#stnr-chapter-meta').textContent =
-    `第 ${clamped + 1} / ${state.chapters.length} 章 · ${chapter.charCount.toLocaleString()} 字 · 来源：${sourceLabel} · ${chapter.integrityOk ? '完整性一致' : '校验差异提示'}`;
-
   rootEl.querySelector('#stnr-current-chapter-indicator').textContent =
-    `第 ${clamped + 1} / ${state.chapters.length} 章 · 0%`;
+    `${clamped + 1} / ${state.chapters.length} 章`;
+  rootEl.querySelector('#stnr-status-title').textContent = chapter.title;
+  rootEl.querySelector('#stnr-btn-prev').disabled = clamped <= 0;
+  rootEl.querySelector('#stnr-btn-next').disabled = clamped >= state.chapters.length - 1;
 
-  renderChapterTextSafely(rootEl.querySelector('#stnr-chapter-content'), chapter.content);
+  const isSlide = settings.reader.pageTurnMode === 'slide';
+  rootEl.querySelector('#stnr-scroll-viewport').hidden = isSlide;
+  rootEl.querySelector('#stnr-slide-viewport').hidden = !isSlide;
 
-  const prevBtn = rootEl.querySelector('#stnr-btn-prev');
-  const nextBtn = rootEl.querySelector('#stnr-btn-next');
-  prevBtn.disabled = clamped <= 0;
-  nextBtn.disabled = clamped >= state.chapters.length - 1;
-
-  const viewport = rootEl.querySelector('#stnr-scroll-viewport');
-  requestAnimationFrame(() => {
-    if (scrollRatio !== null && viewport.scrollHeight > viewport.clientHeight) {
-      viewport.scrollTop = Math.round(scrollRatio * (viewport.scrollHeight - viewport.clientHeight));
-    } else {
-      viewport.scrollTop = Math.max(0, scrollTop);
-    }
-    updateProgressBar();
-  });
+  if (isSlide) {
+    renderChapterInto(rootEl.querySelector('#stnr-slide-columns'), chapter, settings.reader);
+    requestAnimationFrame(() => {
+      recomputeSlidePages();
+      if (paragraphIndex !== null) {
+        jumpSlideToParagraph(paragraphIndex);
+      } else if (state.pendingLastPage) {
+        setSlidePage(Math.max(0, state.totalPages - 1));
+        state.pendingLastPage = false;
+      } else {
+        setSlidePage(0);
+      }
+    });
+  } else {
+    renderChapterInto(rootEl.querySelector('#stnr-article'), chapter, settings.reader);
+    const vp = rootEl.querySelector('#stnr-scroll-viewport');
+    requestAnimationFrame(() => {
+      if (paragraphIndex !== null) {
+        const el = vp.querySelector(`[data-para-index="${paragraphIndex}"]`);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          highlightParagraphTemporarily(el);
+        }
+      } else if (scrollRatio !== null && vp.scrollHeight > vp.clientHeight) {
+        vp.scrollTop = Math.round(scrollRatio * (vp.scrollHeight - vp.clientHeight));
+      } else {
+        vp.scrollTop = Math.max(0, scrollTop);
+      }
+      updateStatusDisplay();
+    });
+  }
 
   scheduleProgressSave({
     chapterIndex: clamped,
@@ -236,293 +273,598 @@ export function showChapter(index, { scrollTop = 0, scrollRatio = null } = {}) {
     scrollTop: Math.max(0, scrollTop),
   }, ctx);
 
-  renderToc();
-  renderChapterIllustrations(chapter);
-  if (state.activeRightPane === 'illustrate') {
-    refreshBaiBaiPane(chapter);
+  if (state.activeDrawer === 'toc') renderToc();
+  emit('chapter:changed', { chapter, index: clamped, bookMeta: ensureBookMetadata(ctx) });
+}
+
+function splitParagraphLines(content) {
+  return String(content ?? '').split(/\r?\n/);
+}
+
+function renderChapterInto(container, chapter, readerSettings) {
+  if (!container) return;
+  const isSlide = readerSettings.pageTurnMode === 'slide';
+
+  let headerEl;
+  let chapterIllEl;
+  let parasEl;
+
+  if (isSlide) {
+    container.textContent = '';
+    headerEl = document.createElement('header');
+    headerEl.className = 'stnr-chapter-header';
+    const metaEl = document.createElement('div');
+    metaEl.className = 'stnr-chapter-meta';
+    const titleEl = document.createElement('h1');
+    titleEl.className = 'stnr-chapter-title';
+    headerEl.append(metaEl, titleEl);
+
+    chapterIllEl = document.createElement('section');
+    chapterIllEl.className = 'stnr-illustrations';
+    chapterIllEl.hidden = true;
+
+    parasEl = document.createElement('div');
+    parasEl.className = 'stnr-paragraphs';
+
+    container.append(headerEl, chapterIllEl, parasEl);
+  } else {
+    headerEl = container.querySelector('#stnr-chapter-header');
+    chapterIllEl = container.querySelector('#stnr-chapter-illustrations');
+    parasEl = container.querySelector('#stnr-paragraphs');
   }
 
-  emit('chapter:changed', { chapter, index: clamped, bookMeta });
+  const sourceLabel = chapter.recoveredFrom === 'extra' ? '原文直读' : '恢复索引';
+  headerEl.querySelector('.stnr-chapter-meta').textContent =
+    `第 ${state.currentIndex + 1} / ${state.chapters.length} 章 · ${chapter.charCount.toLocaleString()} 字 · ${sourceLabel}`;
+  headerEl.querySelector('.stnr-chapter-title').textContent = chapter.title;
+
+  // Group illustrations by paragraphIndex (null => top of chapter)
+  const byPara = new Map();
+  const chapterLevel = [];
+  if (readerSettings.showIllustrations) {
+    for (const ill of state.chapterIllustrations) {
+      if (typeof ill.paragraphIndex === 'number' && ill.paragraphIndex >= 0) {
+        if (!byPara.has(ill.paragraphIndex)) byPara.set(ill.paragraphIndex, []);
+        byPara.get(ill.paragraphIndex).push(ill);
+      } else {
+        chapterLevel.push(ill);
+      }
+    }
+  }
+
+  if (chapterLevel.length > 0) {
+    chapterIllEl.textContent = '';
+    for (const ill of chapterLevel) {
+      chapterIllEl.appendChild(buildIllustrationCard(ill, chapter.title));
+    }
+    chapterIllEl.hidden = false;
+  } else {
+    chapterIllEl.hidden = true;
+  }
+
+  // Render paragraphs safely via textContent only (zero HTML injection, 100% verbatim!)
+  parasEl.textContent = '';
+  const frag = document.createDocumentFragment();
+  const lines = state.currentParagraphs;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const paraIlls = byPara.get(i) || [];
+
+    if (line.length === 0 && paraIlls.length === 0) {
+      const blank = document.createElement('div');
+      blank.className = 'stnr-blank-line';
+      blank.setAttribute('aria-hidden', 'true');
+      frag.appendChild(blank);
+      continue;
+    }
+
+    const block = document.createElement('div');
+    block.className = 'stnr-para-block';
+    block.dataset.paraIndex = String(i);
+
+    if (line.length > 0) {
+      const wrap = document.createElement('div');
+      wrap.className = 'stnr-para-text-wrap';
+      wrap.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        openSelectionModal(i);
+      });
+      const p = document.createElement('p');
+      p.className = 'stnr-paragraph';
+      p.textContent = line;
+      wrap.appendChild(p);
+      block.appendChild(wrap);
+    }
+
+    if (paraIlls.length > 0) {
+      const illWrap = document.createElement('div');
+      illWrap.className = 'stnr-para-illustrations';
+      const foldKey = `${chapter.chapterId}:${i}`;
+      const isCollapsed = state.collapsedParas.has(foldKey)
+        ? !readerSettings.collapseImages
+        : Boolean(readerSettings.collapseImages);
+
+      if (isCollapsed) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'stnr-fold-btn';
+        btn.textContent = `展开配图（${paraIlls.length} 张）`;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          state.collapsedParas.add(foldKey);
+          renderChapterInto(container, chapter, readerSettings);
+          if (isSlide) requestAnimationFrame(recomputeSlidePages);
+        });
+        illWrap.appendChild(btn);
+      } else {
+        for (const ill of paraIlls) {
+          illWrap.appendChild(buildIllustrationCard(ill, chapter.title));
+        }
+      }
+      block.appendChild(illWrap);
+    }
+
+    frag.appendChild(block);
+  }
+
+  parasEl.appendChild(frag);
+}
+
+function buildIllustrationCard(ill, fallbackTitle) {
+  const fig = document.createElement('figure');
+  fig.className = 'stnr-ill-card';
+  const img = document.createElement('img');
+  img.src = ill.dataUrl;
+  img.alt = ill.rawSelection || ill.prompt || fallbackTitle;
+  img.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openLightbox(ill);
+  });
+  const cap = document.createElement('figcaption');
+  const txt = document.createElement('span');
+  txt.textContent = (ill.rawSelection || ill.prompt || '章节配图').slice(0, 42);
+  txt.style.overflow = 'hidden';
+  txt.style.textOverflow = 'ellipsis';
+  txt.style.whiteSpace = 'nowrap';
+  cap.appendChild(txt);
+  fig.append(img, cap);
+  return fig;
+}
+
+function highlightParagraphTemporarily(blockEl) {
+  const wrap = blockEl.querySelector('.stnr-para-text-wrap');
+  if (!wrap) return;
+  wrap.classList.add('is-highlighted');
+  setTimeout(() => wrap.classList.remove('is-highlighted'), 1800);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Paginated Slide Mode helpers                                               */
+/* -------------------------------------------------------------------------- */
+
+function recomputeSlidePages() {
+  const vp = rootEl?.querySelector('#stnr-slide-viewport');
+  const cols = rootEl?.querySelector('#stnr-slide-columns');
+  if (!vp || !cols || vp.hidden) return;
+  const w = Math.floor(vp.clientWidth);
+  const h = Math.floor(vp.clientHeight - 62);
+  if (w <= 0 || h <= 0) return;
+
+  state.pageWidth = w;
+  cols.style.width = `${w}px`;
+  cols.style.height = `${h}px`;
+  cols.style.columnWidth = `${w}px`;
+
+  const pages = Math.max(1, Math.ceil((cols.scrollWidth - 4) / w));
+  state.totalPages = pages;
+  if (state.pageIndex >= pages) state.pageIndex = pages - 1;
+  applySlideOffset(0, false);
+  updateStatusDisplay();
+}
+
+function setSlidePage(idx) {
+  state.pageIndex = Math.max(0, Math.min(state.totalPages - 1, idx));
+  applySlideOffset(0, false);
+  updateStatusDisplay();
+}
+
+function applySlideOffset(dx, dragging) {
+  const cols = rootEl?.querySelector('#stnr-slide-columns');
+  if (!cols) return;
+  cols.classList.toggle('is-dragging', Boolean(dragging));
+  const base = -(state.pageIndex * state.pageWidth);
+  cols.style.transform = `translate3d(${base + dx}px, 0, 0)`;
+}
+
+function jumpSlideToParagraph(paraIdx) {
+  const cols = rootEl?.querySelector('#stnr-slide-columns');
+  if (!cols || !state.pageWidth) return;
+  const target = cols.querySelector(`[data-para-index="${paraIdx}"]`);
+  if (!target) return;
+  const relLeft = target.getBoundingClientRect().left - cols.getBoundingClientRect().left;
+  setSlidePage(Math.floor(Math.max(0, relLeft) / state.pageWidth));
+}
+
+function flipSlidePage(delta) {
+  setMenuVisible(false);
+  if (delta > 0) {
+    if (state.pageIndex < state.totalPages - 1) {
+      setSlidePage(state.pageIndex + 1);
+    } else if (state.currentIndex < state.chapters.length - 1) {
+      showChapter(state.currentIndex + 1, { goToEnd: false });
+    }
+  } else {
+    if (state.pageIndex > 0) {
+      setSlidePage(state.pageIndex - 1);
+    } else if (state.currentIndex > 0) {
+      showChapter(state.currentIndex - 1, { goToEnd: true });
+    }
+  }
+}
+
+function updateStatusDisplay() {
+  const settings = ensureExtensionSettings();
+  const isSlide = settings.reader.pageTurnMode === 'slide';
+  const slider = rootEl.querySelector('#stnr-progress-slider');
+  const pctEl = rootEl.querySelector('#stnr-progress-text');
+  const statusEl = rootEl.querySelector('#stnr-status-progress');
+
+  if (state.chapters.length === 0) {
+    pctEl.textContent = '0%';
+    statusEl.textContent = '0 / 0 章';
+    return;
+  }
+
+  if (isSlide) {
+    const cur = Math.min(state.totalPages, state.pageIndex + 1);
+    slider.min = '1';
+    slider.max = String(Math.max(1, state.totalPages));
+    slider.value = String(cur);
+    pctEl.textContent = `${cur}/${state.totalPages}`;
+    statusEl.textContent = `${cur}/${state.totalPages} · ${state.currentIndex + 1}/${state.chapters.length}章`;
+  } else {
+    const vp = rootEl.querySelector('#stnr-scroll-viewport');
+    const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    const pct = maxScroll > 0 ? Math.round((vp.scrollTop / maxScroll) * 100) : 100;
+    slider.min = '0';
+    slider.max = '100';
+    slider.value = String(pct);
+    pctEl.textContent = `${pct}%`;
+    statusEl.textContent = `${pct}% · ${state.currentIndex + 1}/${state.chapters.length}章`;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Bottom-sheet Drawer (TOC / Settings / Gallery / Bookmarks)                 */
+/* -------------------------------------------------------------------------- */
+
+function openDrawer(name) {
+  setMenuVisible(false);
+  state.activeDrawer = name;
+  const titles = {
+    toc: '章节目录',
+    settings: '阅读设置',
+    gallery: `本书图库（${state.bookIllustrations.filter((i) => i.dataUrl).length}）`,
+    bookmarks: '书签列表',
+  };
+  rootEl.querySelector('#stnr-drawer-title').textContent = titles[name] || '';
+  rootEl.querySelector('#stnr-pane-toc').hidden = name !== 'toc';
+  rootEl.querySelector('#stnr-pane-settings').hidden = name !== 'settings';
+  rootEl.querySelector('#stnr-pane-gallery').hidden = name !== 'gallery';
+  rootEl.querySelector('#stnr-pane-bookmarks').hidden = name !== 'bookmarks';
+  rootEl.querySelector('#stnr-drawer-backdrop').hidden = false;
+
+  if (name === 'toc') renderToc();
+  if (name === 'settings') syncSettingsUI(ensureExtensionSettings().reader);
+  if (name === 'gallery') renderGalleryPane();
+  if (name === 'bookmarks') renderBookmarksPane();
+}
+
+function closeDrawer() {
+  state.activeDrawer = null;
+  if (rootEl) rootEl.querySelector('#stnr-drawer-backdrop').hidden = true;
 }
 
 function renderToc() {
   const listEl = rootEl.querySelector('#stnr-toc-list');
-  const headerTitle = rootEl.querySelector('#stnr-toc-header-title');
-  if (headerTitle) headerTitle.textContent = `章节目录（${state.chapters.length}）`;
-  if (!listEl) return;
   listEl.textContent = '';
-
-  const filter = state.tocFilter.trim().toLowerCase();
-  const fragment = document.createDocumentFragment();
-
-  state.chapters.forEach((chapter, idx) => {
-    if (filter && !chapter.title.toLowerCase().includes(filter)) return;
+  const countMap = new Map();
+  for (const ill of state.bookIllustrations) {
+    if (!ill.dataUrl) continue;
+    countMap.set(ill.chapterId, (countMap.get(ill.chapterId) || 0) + 1);
+  }
+  const q = state.tocFilter.trim().toLowerCase();
+  const frag = document.createDocumentFragment();
+  state.chapters.forEach((ch, idx) => {
+    if (q && !ch.title.toLowerCase().includes(q)) return;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'stnr-toc-item';
     if (idx === state.currentIndex) btn.classList.add('is-active');
-    if (chapter.chapterType === 'volume') btn.classList.add('is-volume');
-    btn.title = chapter.title;
-
     const label = document.createElement('span');
     label.className = 'stnr-toc-item-label';
-    label.textContent = `${String(idx + 1).padStart(2, '0')}. ${chapter.title}`;
-
-    const count = document.createElement('span');
-    count.className = 'stnr-toc-item-count';
-    count.textContent = `${chapter.charCount.toLocaleString()}`;
-
-    btn.append(label, count);
+    label.textContent = ch.title;
+    const meta = document.createElement('span');
+    meta.className = 'stnr-toc-item-meta';
+    const imgCount = countMap.get(ch.chapterId) || 0;
+    meta.textContent = imgCount > 0 ? `${imgCount} 图` : `${ch.charCount.toLocaleString()} 字`;
+    btn.append(label, meta);
     btn.addEventListener('click', () => {
+      closeDrawer();
       showChapter(idx);
-      if (window.innerWidth <= 820) {
-        rootEl.querySelector('#stnr-toc-drawer').hidden = true;
-      }
     });
-    fragment.appendChild(btn);
+    frag.appendChild(btn);
   });
-
-  listEl.appendChild(fragment);
+  listEl.appendChild(frag);
 }
 
-function updateProgressBar() {
-  const viewport = rootEl.querySelector('#stnr-scroll-viewport');
-  const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
-  const ratio = maxScroll > 0 ? Math.min(1, viewport.scrollTop / maxScroll) : 1;
-  const pct = Math.round(ratio * 100);
-  rootEl.querySelector('#stnr-progress-fill').style.width = `${pct}%`;
-  rootEl.querySelector('#stnr-progress-text').textContent = `阅读进度 ${pct}%`;
-  if (state.chapters.length > 0) {
-    rootEl.querySelector('#stnr-current-chapter-indicator').textContent =
-      `第 ${state.currentIndex + 1} / ${state.chapters.length} 章 · ${pct}%`;
-  }
-  return ratio;
-}
-
-/* -------------------------------------------------------------------------- */
-/* Right Drawer (Settings / Bookmarks / ST-BaiBai-Image)                      */
-/* -------------------------------------------------------------------------- */
-
-function openRightPane(paneName) {
-  const drawer = rootEl.querySelector('#stnr-right-drawer');
-  const toggleBtnMap = {
-    settings: '#stnr-btn-toggle-settings',
-    bookmarks: '#stnr-btn-open-bookmarks',
-    illustrate: '#stnr-btn-open-illustrate',
-  };
-  Object.values(toggleBtnMap).forEach((sel) => rootEl.querySelector(sel)?.classList.remove('is-active'));
-
-  if (state.activeRightPane === paneName && !drawer.hidden) {
-    drawer.hidden = true;
-    state.activeRightPane = null;
+function renderGalleryPane() {
+  const grid = rootEl.querySelector('#stnr-gallery-grid');
+  grid.textContent = '';
+  const valid = state.bookIllustrations.filter((i) => Boolean(i.dataUrl));
+  if (valid.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'stnr-integration-msg';
+    p.style.gridColumn = '1 / -1';
+    p.style.textAlign = 'center';
+    p.style.padding = '36px 0';
+    p.textContent = '本书暂无配图。双击正文任意段落或点底部「生图」，即可选取片段调用柏宝绘配图。';
+    grid.appendChild(p);
     return;
   }
 
-  state.activeRightPane = paneName;
-  drawer.hidden = false;
-  if (toggleBtnMap[paneName]) rootEl.querySelector(toggleBtnMap[paneName])?.classList.add('is-active');
+  for (const ill of valid) {
+    const item = document.createElement('div');
+    item.className = 'stnr-gallery-item';
+    const thumb = document.createElement('button');
+    thumb.type = 'button';
+    thumb.className = 'stnr-gallery-thumb';
+    const img = document.createElement('img');
+    img.src = ill.dataUrl;
+    img.alt = ill.rawSelection || ill.prompt || '配图';
+    thumb.appendChild(img);
+    thumb.addEventListener('click', () => openLightbox(ill));
 
-  const titles = {
-    settings: '阅读排版设置',
-    bookmarks: '书签管理',
-    illustrate: '章节配图（柏宝绘）',
-  };
-  rootEl.querySelector('#stnr-right-title').textContent = titles[paneName] || '面板';
-  rootEl.querySelector('#stnr-pane-settings').hidden = paneName !== 'settings';
-  rootEl.querySelector('#stnr-pane-bookmarks').hidden = paneName !== 'bookmarks';
-  rootEl.querySelector('#stnr-pane-illustrate').hidden = paneName !== 'illustrate';
-
-  if (paneName === 'bookmarks') renderBookmarksPane();
-  if (paneName === 'illustrate') refreshBaiBaiPane(state.chapters[state.currentIndex]);
-}
-
-function syncSettingsControls(reader) {
-  rootEl.querySelector('#stnr-set-font').value = reader.fontFamily;
-  rootEl.querySelector('#stnr-set-font-size').value = reader.fontSize;
-  rootEl.querySelector('#stnr-val-font-size').textContent = `${reader.fontSize}px`;
-  rootEl.querySelector('#stnr-set-line-height').value = reader.lineHeight;
-  rootEl.querySelector('#stnr-val-line-height').textContent = String(reader.lineHeight);
-  rootEl.querySelector('#stnr-set-para-gap').value = reader.paragraphSpacing;
-  rootEl.querySelector('#stnr-val-para-gap').textContent = `${reader.paragraphSpacing}px`;
-  rootEl.querySelector('#stnr-set-width').value = reader.contentWidth;
-  rootEl.querySelector('#stnr-val-width').textContent = `${reader.contentWidth}px`;
-  rootEl.querySelector('#stnr-set-custom-colors').checked = Boolean(reader.useCustomColors);
-  rootEl.querySelector('#stnr-set-bg').value = reader.customBg;
-  rootEl.querySelector('#stnr-set-text').value = reader.customText;
-  rootEl.querySelector('#stnr-set-indent').checked = Boolean(reader.textIndent);
-  rootEl.querySelector('#stnr-set-show-illustrate').checked = Boolean(reader.showIllustrations);
-
-  rootEl.querySelectorAll('.stnr-theme-chip').forEach((chip) => {
-    chip.classList.toggle('is-active', chip.dataset.theme === reader.theme);
-  });
-}
-
-async function handleAddBookmark() {
-  const chapter = state.chapters[state.currentIndex];
-  if (!chapter) return;
-  const viewport = rootEl.querySelector('#stnr-scroll-viewport');
-  const ratio = updateProgressBar();
-  const excerpt = getVisibleExcerpt(rootEl.querySelector('#stnr-chapter-content'));
-  try {
-    const bm = await addBookmark({
-      chapterId: chapter.chapterId,
-      chapterIndex: state.currentIndex,
-      chapterTitle: chapter.title,
-      scrollTop: viewport.scrollTop,
-      scrollRatio: ratio,
-      excerpt,
+    const meta = document.createElement('div');
+    meta.className = 'stnr-gallery-meta';
+    const label = document.createElement('span');
+    label.className = 'stnr-num';
+    const pPart = typeof ill.paragraphIndex === 'number' ? ` · P${ill.paragraphIndex + 1}` : '';
+    label.textContent = `第 ${(ill.chapterIndex ?? 0) + 1} 章${pPart}`;
+    const jump = document.createElement('button');
+    jump.type = 'button';
+    jump.className = 'stnr-text-btn';
+    jump.textContent = '定位';
+    jump.addEventListener('click', () => {
+      closeDrawer();
+      const chIdx = state.chapters.findIndex((c) => c.chapterId === ill.chapterId);
+      showChapter(chIdx >= 0 ? chIdx : ill.chapterIndex || 0, {
+        paragraphIndex: typeof ill.paragraphIndex === 'number' ? ill.paragraphIndex : null,
+      });
     });
-    showToast(`已添加书签：${chapter.title}`);
-    renderBookmarksPane();
-    emit('bookmark:changed', { action: 'add', bookmark: bm, bookMeta: ensureBookMetadata() });
-  } catch (err) {
-    showToast(`添加书签失败：${err?.message || err}`);
+    meta.append(label, jump);
+    item.append(thumb, meta);
+    grid.appendChild(item);
   }
+}
+
+function updateBookmarkCount() {
+  const count = listBookmarks().length;
+  const el = rootEl?.querySelector('#stnr-bm-btn-label');
+  if (el) el.textContent = `书签(${count})`;
 }
 
 function renderBookmarksPane() {
   const listEl = rootEl.querySelector('#stnr-bookmark-list');
-  const countLabel = rootEl.querySelector('#stnr-bookmark-count-label');
-  const bookmarks = listBookmarks();
-  if (countLabel) countLabel.textContent = `列表(${bookmarks.length})`;
-  if (!listEl) return;
   listEl.textContent = '';
-
-  if (bookmarks.length === 0) {
-    const empty = document.createElement('p');
-    empty.className = 'stnr-integration-status';
-    empty.textContent = '暂无书签。阅读时点击顶部“书签”即可记录当前位置。';
-    listEl.appendChild(empty);
+  const items = listBookmarks();
+  updateBookmarkCount();
+  if (items.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'stnr-integration-msg';
+    p.textContent = '暂无书签。阅读时双击段落或在顶部添加书签即可记录位置。';
+    listEl.appendChild(p);
     return;
   }
-
-  for (const bm of bookmarks) {
+  for (const bm of items) {
     const card = document.createElement('div');
     card.className = 'stnr-bookmark-item';
-
     const title = document.createElement('button');
     title.type = 'button';
     title.className = 'stnr-bookmark-title';
-    title.textContent = bm.chapterTitle || `第 ${(bm.chapterIndex ?? 0) + 1} 章`;
+    title.textContent = bm.chapterTitle;
     title.addEventListener('click', () => {
+      closeDrawer();
       const idx = state.chapters.findIndex((c) => c.chapterId === bm.chapterId);
       showChapter(idx >= 0 ? idx : bm.chapterIndex || 0, {
         scrollTop: bm.scrollTop || 0,
         scrollRatio: typeof bm.scrollRatio === 'number' ? bm.scrollRatio : null,
       });
     });
-
-    const excerpt = document.createElement('div');
-    excerpt.className = 'stnr-bookmark-excerpt';
-    excerpt.textContent = bm.excerpt || '（无正文摘录）';
-
+    const ex = document.createElement('p');
+    ex.className = 'stnr-bookmark-excerpt';
+    ex.textContent = bm.excerpt || '（无正文摘录）';
     const meta = document.createElement('div');
     meta.className = 'stnr-bookmark-meta';
     const pct = document.createElement('span');
     pct.textContent = `位置 ${Math.round((bm.scrollRatio || 0) * 100)}%`;
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'stnr-text-btn';
-    delBtn.textContent = '删除';
-    delBtn.addEventListener('click', async () => {
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'stnr-text-btn';
+    del.textContent = '删除';
+    del.addEventListener('click', async () => {
       await removeBookmark(bm.id);
       renderBookmarksPane();
-      showToast('书签已删除');
+      showToast('已删除书签');
     });
-    meta.append(pct, delBtn);
-
-    card.append(title, excerpt, meta);
+    meta.append(pct, del);
+    card.append(title, ex, meta);
     listEl.appendChild(card);
   }
 }
 
-/* -------------------------------------------------------------------------- */
-/* ST-BaiBai-Image Integration Pane                                           */
-/* -------------------------------------------------------------------------- */
-
-async function renderChapterIllustrations(chapter) {
-  const section = rootEl.querySelector('#stnr-illustrations');
-  const settings = ensureExtensionSettings();
-  if (!chapter || !settings.reader.showIllustrations) {
-    section.hidden = true;
-    return;
-  }
-  const items = await getChapterIllustrations(chapter.chapterId);
-  const valid = items.filter((i) => Boolean(i.dataUrl));
-  if (valid.length === 0) {
-    section.hidden = true;
-    return;
-  }
-
-  section.textContent = '';
-  for (const item of valid) {
-    const fig = document.createElement('figure');
-    fig.className = 'stnr-ill-card';
-    const img = document.createElement('img');
-    img.src = item.dataUrl;
-    img.alt = item.prompt || chapter.title;
-    const cap = document.createElement('figcaption');
-    const txt = document.createElement('span');
-    txt.textContent = (item.prompt || '章节配图').slice(0, 48);
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'stnr-text-btn';
-    del.textContent = '移除';
-    del.addEventListener('click', async () => {
-      await removeChapterIllustration(chapter.chapterId, item.id);
-      renderChapterIllustrations(chapter);
-      if (state.activeRightPane === 'illustrate') refreshBaiBaiPane(chapter);
-    });
-    cap.append(txt, del);
-    fig.append(img, cap);
-    section.appendChild(fig);
-  }
-  section.hidden = false;
+function syncSettingsUI(reader) {
+  rootEl.querySelectorAll('.stnr-mode-card').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.mode === reader.pageTurnMode);
+  });
+  rootEl.querySelectorAll('.stnr-theme-chip').forEach((btn) => {
+    btn.classList.toggle('is-active', !reader.useCustomColors && btn.dataset.theme === reader.theme);
+  });
+  rootEl.querySelectorAll('.stnr-font-chip').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.font === reader.fontFamily);
+  });
+  rootEl.querySelector('#stnr-val-font-size').textContent = `${reader.fontSize}px`;
+  rootEl.querySelector('#stnr-val-line-height').textContent = Number(reader.lineHeight).toFixed(1);
+  rootEl.querySelector('#stnr-val-para-gap').textContent = `${reader.paragraphSpacing}px`;
+  rootEl.querySelector('#stnr-val-width').textContent = `${reader.contentWidth}px`;
+  rootEl.querySelector('#stnr-set-indent').checked = Boolean(reader.textIndent);
+  rootEl.querySelector('#stnr-set-show-illustrate').checked = Boolean(reader.showIllustrations);
+  rootEl.querySelector('#stnr-set-collapse-images').checked = Boolean(reader.collapseImages);
+  rootEl.querySelector('#stnr-set-custom-colors').checked = Boolean(reader.useCustomColors);
+  rootEl.querySelector('#stnr-set-bg').value = reader.customBg;
+  rootEl.querySelector('#stnr-set-text').value = reader.customText;
 }
 
-async function refreshBaiBaiPane(chapter) {
-  const statusEl = rootEl.querySelector('#stnr-baibai-status');
-  const promptEl = rootEl.querySelector('#stnr-baibai-prompt');
-  const charSelect = rootEl.querySelector('#stnr-baibai-character');
-  const genBtn = rootEl.querySelector('#stnr-btn-baibai-generate');
-  const galleryEl = rootEl.querySelector('#stnr-baibai-gallery');
+/* -------------------------------------------------------------------------- */
+/* yuedu-style Double-Click / Double-Tap Selection Modal ("选取正文")          */
+/* -------------------------------------------------------------------------- */
+
+async function openSelectionModal(anchorParaIdx = null) {
+  const chapter = state.chapters[state.currentIndex];
+  if (!chapter) return;
+
+  setMenuVisible(false);
+  const nativeSelected = window.getSelection()?.toString().trim() || '';
+
+  // Find default non-empty anchor paragraph
+  const nonEmptyIndices = [];
+  for (let i = 0; i < state.currentParagraphs.length; i++) {
+    if (state.currentParagraphs[i].trim().length > 0) nonEmptyIndices.push(i);
+  }
+  if (nonEmptyIndices.length === 0) return;
+
+  let anchor = anchorParaIdx;
+  if (anchor === null || !state.currentParagraphs[anchor]?.trim()) {
+    anchor = nonEmptyIndices[0];
+  }
+  state.selAnchorIdx = anchor;
+  buildSelectionUnits('context', nativeSelected);
+
+  rootEl.querySelector('#stnr-select-modal').hidden = false;
+  rootEl.querySelector('#stnr-baibai-msg').textContent = '';
 
   const status = await getBaiBaiBackendStatus();
-  statusEl.textContent = status.label;
-  genBtn.disabled = !status.available || !chapter;
-
-  if (chapter && state.lastPromptChapterId !== chapter.chapterId) {
-    promptEl.value = buildPromptSuggestion(chapter).prompt;
-    state.lastPromptChapterId = chapter.chapterId;
-  }
+  rootEl.querySelector('#stnr-baibai-status').textContent = `柏宝绘：${status.label}`;
+  rootEl.querySelector('#stnr-btn-baibai-generate').disabled = !status.available;
 
   const chars = await getBaiBaiCharacters();
-  charSelect.textContent = '';
+  const sel = rootEl.querySelector('#stnr-baibai-character');
+  sel.textContent = '';
   const noneOpt = document.createElement('option');
   noneOpt.value = '';
-  noneOpt.textContent = '不指定角色';
-  charSelect.appendChild(noneOpt);
+  noneOpt.textContent = '不指定角色参考';
+  sel.appendChild(noneOpt);
   for (const ch of chars) {
     const opt = document.createElement('option');
     opt.value = ch.id || ch.name || '';
     opt.textContent = ch.name || ch.title || ch.id;
-    charSelect.appendChild(opt);
+    sel.appendChild(opt);
+  }
+}
+
+function buildSelectionUnits(preset, overridePrompt = '') {
+  state.selPreset = preset;
+  const all = [];
+  for (let i = 0; i < state.currentParagraphs.length; i++) {
+    const t = state.currentParagraphs[i].trim();
+    if (t.length > 0) all.push({ paraIdx: i, text: state.currentParagraphs[i] });
+  }
+  const anchorPos = Math.max(0, all.findIndex((u) => u.paraIdx >= state.selAnchorIdx));
+
+  if (preset === 'chapter') {
+    state.selUnits = all;
+    state.selStart = 0;
+    state.selEnd = Math.max(0, all.length - 1);
+  } else if (preset === 'current') {
+    const start = Math.max(0, anchorPos - 2);
+    const end = Math.min(all.length - 1, anchorPos + 2);
+    state.selUnits = all.slice(start, end + 1);
+    const localIdx = anchorPos - start;
+    state.selStart = localIdx;
+    state.selEnd = localIdx;
+  } else {
+    // 'context': surrounding window centered on clicked paragraph (yuedu style!)
+    const start = Math.max(0, anchorPos - 4);
+    const end = Math.min(all.length - 1, anchorPos + 4);
+    state.selUnits = all.slice(start, end + 1);
+    state.selStart = Math.max(0, anchorPos - start - 1);
+    state.selEnd = Math.min(state.selUnits.length - 1, anchorPos - start + 1);
   }
 
-  galleryEl.textContent = '';
-  if (chapter) {
-    const items = await getChapterIllustrations(chapter.chapterId);
-    for (const item of items) {
-      if (!item.dataUrl) continue;
-      const fig = document.createElement('figure');
-      fig.className = 'stnr-ill-card';
-      const img = document.createElement('img');
-      img.src = item.dataUrl;
-      img.alt = item.prompt || chapter.title;
-      fig.appendChild(img);
-      galleryEl.appendChild(fig);
-    }
-  }
+  rootEl.querySelector('#stnr-sel-preset-context').classList.toggle('is-active', preset === 'context');
+  rootEl.querySelector('#stnr-sel-preset-current').classList.toggle('is-active', preset === 'current');
+  rootEl.querySelector('#stnr-sel-preset-chapter').classList.toggle('is-active', preset === 'chapter');
+
+  renderSelectionUnits(overridePrompt);
+}
+
+function getSelectedExcerptText() {
+  const min = Math.min(state.selStart, state.selEnd);
+  const max = Math.max(state.selStart, state.selEnd);
+  return state.selUnits.slice(min, max + 1).map((u) => u.text).join('\n').trim();
+}
+
+function renderSelectionUnits(overridePrompt = '') {
+  const box = rootEl.querySelector('#stnr-select-units');
+  box.textContent = '';
+  const min = Math.min(state.selStart, state.selEnd);
+  const max = Math.max(state.selStart, state.selEnd);
+
+  state.selUnits.forEach((unit, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'stnr-sel-unit';
+    if (idx >= min && idx <= max) btn.classList.add('is-selected');
+    btn.textContent = unit.text;
+    btn.addEventListener('click', () => {
+      if (idx < min) {
+        state.selStart = idx;
+      } else if (idx > max) {
+        state.selEnd = idx;
+      } else if (min !== max) {
+        if (idx - min <= max - idx) state.selStart = idx;
+        else state.selEnd = idx;
+      }
+      renderSelectionUnits();
+    });
+    box.appendChild(btn);
+  });
+
+  const chosen = overridePrompt || getSelectedExcerptText();
+  rootEl.querySelector('#stnr-select-summary').textContent =
+    `点击段落可扩展或缩小范围 · 已选 ${chosen.length} 字`;
+  rootEl.querySelector('#stnr-baibai-prompt').value = chosen;
+}
+
+function closeSelectionModal() {
+  if (rootEl) rootEl.querySelector('#stnr-select-modal').hidden = true;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Fullscreen Lightbox                                                        */
+/* -------------------------------------------------------------------------- */
+
+function openLightbox(ill) {
+  state.lightboxItem = ill;
+  rootEl.querySelector('#stnr-lightbox-img').src = ill.dataUrl;
+  rootEl.querySelector('#stnr-lightbox-prompt').textContent = ill.rawSelection || ill.prompt || '章节配图';
+  rootEl.querySelector('#stnr-lightbox').hidden = false;
+}
+
+function closeLightbox() {
+  state.lightboxItem = null;
+  if (rootEl) rootEl.querySelector('#stnr-lightbox').hidden = true;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -532,6 +874,8 @@ async function refreshBaiBaiPane(chapter) {
 export async function openImportModal() {
   await ensureReaderDom();
   if (!state.isOpen) await openReader();
+  setMenuVisible(false);
+  closeDrawer();
   rootEl.querySelector('#stnr-import-modal').hidden = false;
   rootEl.querySelector('#stnr-import-error').hidden = true;
 }
@@ -553,7 +897,6 @@ function renderImportPreview() {
     confirmBtn.disabled = true;
     return;
   }
-
   if (session.parseError) {
     errEl.textContent = session.parseError;
     errEl.hidden = false;
@@ -565,19 +908,17 @@ function renderImportPreview() {
   const dup = detectDuplicateImport(session.chapters, session.sourceHash);
   const totalChars = session.chapters.reduce((sum, c) => sum + c.charCount, 0);
   summaryEl.textContent =
-    `文件：${session.fileName} · 编码：${session.encoding} · 识别 ${session.chapters.length} 章 · 正文共 ${totalChars.toLocaleString()} 字` +
+    `文件：${session.fileName} · 编码：${session.encoding} · ${session.chapters.length} 章 · ${totalChars.toLocaleString()} 字` +
     (dup.hasDuplicates ? ` · 提示：检测到 ${dup.duplicateChapterCount} 个重复章节` : '');
 
   previewEl.textContent = '';
-  const fragment = document.createDocumentFragment();
+  const frag = document.createDocumentFragment();
   session.chapters.forEach((ch, idx) => {
     const row = document.createElement('div');
     row.className = 'stnr-preview-row';
-
     const num = document.createElement('span');
-    num.className = 'stnr-preview-idx';
+    num.className = 'stnr-preview-idx stnr-num';
     num.textContent = `#${idx + 1}`;
-
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'stnr-input stnr-preview-title';
@@ -585,31 +926,24 @@ function renderImportPreview() {
     input.addEventListener('change', () => {
       session.chapters = renameChapter(session.chapters, idx, input.value);
     });
-
     const count = document.createElement('span');
-    count.className = 'stnr-preview-count';
+    count.className = 'stnr-preview-count stnr-num';
     count.textContent = `${ch.charCount.toLocaleString()} 字`;
-
     const splitBtn = document.createElement('button');
     splitBtn.type = 'button';
     splitBtn.className = 'stnr-text-btn';
     splitBtn.textContent = '拆分';
-    splitBtn.title = '手动选择位置拆分本章';
     splitBtn.disabled = ch.charCount < 2;
-    splitBtn.addEventListener('click', () => {
-      openSplitEditor(idx);
-    });
-
+    splitBtn.addEventListener('click', () => openSplitEditor(idx));
     const mergeBtn = document.createElement('button');
     mergeBtn.type = 'button';
     mergeBtn.className = 'stnr-text-btn';
-    mergeBtn.textContent = '合并下章';
+    mergeBtn.textContent = '合并';
     mergeBtn.disabled = idx >= session.chapters.length - 1;
     mergeBtn.addEventListener('click', () => {
       session.chapters = mergeChapterWithNext(session.chapters, idx, true);
       renderImportPreview();
     });
-
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'stnr-text-btn';
@@ -618,12 +952,10 @@ function renderImportPreview() {
       session.chapters = removePreviewChapter(session.chapters, idx);
       renderImportPreview();
     });
-
     row.append(num, input, count, splitBtn, mergeBtn, delBtn);
-    fragment.appendChild(row);
+    frag.appendChild(row);
   });
-
-  previewEl.appendChild(fragment);
+  previewEl.appendChild(frag);
   confirmBtn.disabled = session.chapters.length === 0;
 }
 
@@ -632,19 +964,15 @@ function openSplitEditor(chapterIndex) {
   if (!ch) return;
   state.splitTargetIndex = chapterIndex;
   const panel = rootEl.querySelector('#stnr-split-editor');
-  const label = rootEl.querySelector('#stnr-split-editor-label');
   const textarea = rootEl.querySelector('#stnr-split-textarea');
-  const titleInput = rootEl.querySelector('#stnr-split-new-title');
-  const offsetLabel = rootEl.querySelector('#stnr-split-offset-label');
   const midpoint = Math.floor(ch.content.length / 2);
-
-  label.textContent = `拆分章节 #${chapterIndex + 1}：${ch.title}`;
-  titleInput.value = '';
+  rootEl.querySelector('#stnr-split-editor-label').textContent = `拆分 #${chapterIndex + 1}：${ch.title}`;
+  rootEl.querySelector('#stnr-split-new-title').value = '';
   textarea.value = ch.content;
   panel.hidden = false;
   textarea.focus();
   textarea.setSelectionRange(midpoint, midpoint);
-  offsetLabel.textContent = `光标位置：${midpoint} / ${ch.content.length}`;
+  rootEl.querySelector('#stnr-split-offset-label').textContent = `光标位置：${midpoint} / ${ch.content.length}`;
 }
 
 function closeSplitEditor() {
@@ -656,102 +984,275 @@ function closeSplitEditor() {
 /* Event Wiring                                                               */
 /* -------------------------------------------------------------------------- */
 
-function bindReaderEvents(el) {
+function bindEvents(el) {
+  // Overlay menu buttons
   el.querySelector('#stnr-btn-close').addEventListener('click', closeReader);
-  el.querySelector('#stnr-btn-toggle-toc').addEventListener('click', () => {
-    const toc = el.querySelector('#stnr-toc-drawer');
-    toc.hidden = !toc.hidden;
-  });
-  el.querySelector('#stnr-btn-close-toc').addEventListener('click', () => {
-    el.querySelector('#stnr-toc-drawer').hidden = true;
-  });
-  el.querySelector('#stnr-btn-close-right').addEventListener('click', () => {
-    el.querySelector('#stnr-right-drawer').hidden = true;
-    state.activeRightPane = null;
-  });
-
-  el.querySelector('#stnr-toc-search').addEventListener('input', (e) => {
-    state.tocFilter = e.target.value;
-    renderToc();
-  });
-
-  el.querySelector('#stnr-btn-jump').addEventListener('click', () => {
-    const val = Number(el.querySelector('#stnr-jump-input').value);
-    if (Number.isFinite(val) && val >= 1) {
-      showChapter(val - 1);
-    }
-  });
+  el.querySelector('#stnr-btn-import').addEventListener('click', openImportModal);
+  el.querySelector('#stnr-btn-empty-import').addEventListener('click', openImportModal);
+  el.querySelector('#stnr-btn-open-bookmarks').addEventListener('click', () => openDrawer('bookmarks'));
+  el.querySelector('#stnr-btn-drawer-toc').addEventListener('click', () => openDrawer('toc'));
+  el.querySelector('#stnr-btn-drawer-settings').addEventListener('click', () => openDrawer('settings'));
+  el.querySelector('#stnr-btn-drawer-gallery').addEventListener('click', () => openDrawer('gallery'));
+  el.querySelector('#stnr-btn-open-select').addEventListener('click', () => openSelectionModal());
 
   el.querySelector('#stnr-btn-prev').addEventListener('click', () => showChapter(state.currentIndex - 1));
   el.querySelector('#stnr-btn-next').addEventListener('click', () => showChapter(state.currentIndex + 1));
 
-  el.querySelector('#stnr-btn-toggle-settings').addEventListener('click', () => openRightPane('settings'));
-  el.querySelector('#stnr-btn-open-bookmarks').addEventListener('click', () => openRightPane('bookmarks'));
-  el.querySelector('#stnr-btn-open-illustrate').addEventListener('click', () => openRightPane('illustrate'));
-  el.querySelector('#stnr-btn-add-bookmark').addEventListener('click', handleAddBookmark);
-  el.querySelector('#stnr-btn-pane-add-bm').addEventListener('click', handleAddBookmark);
+  // Drawer backdrop close
+  el.querySelector('#stnr-drawer-backdrop').addEventListener('click', (e) => {
+    if (e.target.id === 'stnr-drawer-backdrop') closeDrawer();
+  });
+  el.querySelector('#stnr-btn-close-drawer').addEventListener('click', closeDrawer);
 
-  el.querySelector('#stnr-btn-import').addEventListener('click', openImportModal);
-  el.querySelector('#stnr-btn-empty-import').addEventListener('click', openImportModal);
+  // Canvas single-tap / left-right tap / touch swipe / scroll progress
+  const canvas = el.querySelector('#stnr-canvas');
+  canvas.addEventListener('click', (e) => {
+    if (e.target.closest('button, input, select, textarea, a, figure, .stnr-empty-state')) return;
+    if ((window.getSelection()?.toString().trim() || '').length > 0) return;
+
+    if (state.singleTapTimer) {
+      clearTimeout(state.singleTapTimer);
+      state.singleTapTimer = null;
+      return; // second click of dblclick
+    }
+    const clientX = e.clientX;
+    state.singleTapTimer = setTimeout(() => {
+      state.singleTapTimer = null;
+      if ((window.getSelection()?.toString().trim() || '').length > 0) return;
+      const settings = ensureExtensionSettings();
+      if (state.menuVisible) {
+        setMenuVisible(false);
+        return;
+      }
+      if (settings.reader.pageTurnMode === 'slide') {
+        const ratio = clientX / Math.max(1, window.innerWidth);
+        if (ratio < 0.25) { flipSlidePage(-1); return; }
+        if (ratio > 0.75) { flipSlidePage(1); return; }
+      }
+      setMenuVisible(true);
+    }, 220);
+  });
+
+  // Mobile double-tap & horizontal swipe
+  canvas.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || e.target.closest('button, input, select, textarea, figure')) return;
+    const t = e.touches[0];
+    const paraEl = e.target.closest('[data-para-index]');
+    state.touchStart = {
+      x: t.clientX,
+      y: t.clientY,
+      time: Date.now(),
+      paraIdx: paraEl ? Number(paraEl.dataset.paraIndex) : null,
+      locked: null,
+    };
+  }, { passive: true });
+
+  canvas.addEventListener('touchmove', (e) => {
+    const ts = state.touchStart;
+    if (!ts || e.touches.length !== 1) return;
+    if (ensureExtensionSettings().reader.pageTurnMode !== 'slide') return;
+    const dx = e.touches[0].clientX - ts.x;
+    const dy = e.touches[0].clientY - ts.y;
+    if (!ts.locked && Math.hypot(dx, dy) > 10) {
+      ts.locked = Math.abs(dx) > Math.abs(dy) * 1.2 ? 'x' : 'y';
+    }
+    if (ts.locked === 'x') {
+      applySlideOffset(dx, true);
+    }
+  }, { passive: true });
+
+  canvas.addEventListener('touchend', (e) => {
+    const ts = state.touchStart;
+    state.touchStart = null;
+    if (!ts || !e.changedTouches[0]) return;
+    const dx = e.changedTouches[0].clientX - ts.x;
+    const dy = e.changedTouches[0].clientY - ts.y;
+    const isSlide = ensureExtensionSettings().reader.pageTurnMode === 'slide';
+
+    if (isSlide && ts.locked === 'x') {
+      if (Math.abs(dx) >= 48) {
+        flipSlidePage(dx < 0 ? 1 : -1);
+      } else {
+        applySlideOffset(0, false);
+      }
+      return;
+    }
+
+    if (Math.hypot(dx, dy) > 10) return;
+    if ((window.getSelection()?.toString().trim() || '').length > 0) return;
+
+    const now = Date.now();
+    if (state.lastTap && now - state.lastTap.time < 280 && Math.hypot(dx, dy) < 28) {
+      state.lastTap = null;
+      if (state.singleTapTimer) {
+        clearTimeout(state.singleTapTimer);
+        state.singleTapTimer = null;
+      }
+      if (ts.paraIdx !== null && Number.isFinite(ts.paraIdx)) {
+        openSelectionModal(ts.paraIdx);
+      }
+      return;
+    }
+    state.lastTap = { time: now, x: e.changedTouches[0].clientX, y: e.changedTouches[0].clientY };
+  }, { passive: true });
 
   // Scroll progress tracking
-  let scrollRaf = 0;
-  const viewport = el.querySelector('#stnr-scroll-viewport');
-  viewport.addEventListener('scroll', () => {
-    if (scrollRaf) return;
-    scrollRaf = requestAnimationFrame(() => {
-      scrollRaf = 0;
-      const ratio = updateProgressBar();
+  const scrollVp = el.querySelector('#stnr-scroll-viewport');
+  let raf = 0;
+  scrollVp.addEventListener('scroll', () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      updateStatusDisplay();
       const ch = state.chapters[state.currentIndex];
       if (ch) {
+        const max = Math.max(0, scrollVp.scrollHeight - scrollVp.clientHeight);
         scheduleProgressSave({
           chapterIndex: state.currentIndex,
           chapterId: ch.chapterId,
-          scrollTop: Math.round(viewport.scrollTop),
-          scrollRatio: ratio,
+          scrollTop: Math.round(scrollVp.scrollTop),
+          scrollRatio: max > 0 ? scrollVp.scrollTop / max : 0,
         });
       }
     });
   });
 
-  // Reading settings controls
-  el.querySelectorAll('.stnr-theme-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      const reader = updateReaderSettings({ theme: chip.dataset.theme, useCustomColors: false });
-      applyReaderThemeVariables(rootEl, reader);
-      syncSettingsControls(reader);
+  // Bottom bar slider
+  el.querySelector('#stnr-progress-slider').addEventListener('input', (e) => {
+    const val = Number(e.target.value);
+    if (ensureExtensionSettings().reader.pageTurnMode === 'slide') {
+      setSlidePage(val - 1);
+    } else {
+      const max = Math.max(0, scrollVp.scrollHeight - scrollVp.clientHeight);
+      scrollVp.scrollTop = (max * val) / 100;
+      updateStatusDisplay();
+    }
+  });
+
+  // TOC search & jump
+  el.querySelector('#stnr-toc-search').addEventListener('input', (e) => {
+    state.tocFilter = e.target.value;
+    renderToc();
+  });
+  el.querySelector('#stnr-btn-jump').addEventListener('click', () => {
+    const n = Number(el.querySelector('#stnr-jump-input').value);
+    if (n >= 1) {
+      closeDrawer();
+      showChapter(n - 1);
+    }
+  });
+
+  // Settings handlers
+  const applyAndRefresh = (patch, rerender = false) => {
+    const next = updateReaderSettings(patch);
+    applyReaderThemeVariables(rootEl, next);
+    syncSettingsUI(next);
+    if (rerender && state.chapters[state.currentIndex]) {
+      showChapter(state.currentIndex);
+    } else if (next.pageTurnMode === 'slide') {
+      requestAnimationFrame(recomputeSlidePages);
+    }
+  };
+
+  el.querySelectorAll('.stnr-mode-card').forEach((btn) => {
+    btn.addEventListener('click', () => applyAndRefresh({ pageTurnMode: btn.dataset.mode }, true));
+  });
+  el.querySelectorAll('.stnr-theme-chip').forEach((btn) => {
+    btn.addEventListener('click', () => applyAndRefresh({ theme: btn.dataset.theme, useCustomColors: false }));
+  });
+  el.querySelectorAll('.stnr-font-chip').forEach((btn) => {
+    btn.addEventListener('click', () => applyAndRefresh({ fontFamily: btn.dataset.font }));
+  });
+
+  el.querySelectorAll('[data-step-target]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.stepTarget;
+      const delta = Number(btn.dataset.stepDelta);
+      const cur = Number(ensureExtensionSettings().reader[key]) || 0;
+      const limits = {
+        fontSize: [14, 30, 0],
+        lineHeight: [1.3, 2.6, 1],
+        paragraphSpacing: [4, 36, 0],
+        contentWidth: [520, 1080, 0],
+      };
+      const [min, max, dec] = limits[key];
+      const nextVal = Math.max(min, Math.min(max, Number((cur + delta).toFixed(dec))));
+      applyAndRefresh({ [key]: nextVal });
     });
   });
 
-  const bindSetting = (selector, eventName, getter) => {
-    el.querySelector(selector).addEventListener(eventName, (e) => {
-      const reader = updateReaderSettings(getter(e.target));
-      applyReaderThemeVariables(rootEl, reader);
-      syncSettingsControls(reader);
-      if (selector === '#stnr-set-show-illustrate') {
-        renderChapterIllustrations(state.chapters[state.currentIndex]);
-      }
+  el.querySelector('#stnr-set-indent').addEventListener('change', (e) => applyAndRefresh({ textIndent: e.target.checked }));
+  el.querySelector('#stnr-set-show-illustrate').addEventListener('change', (e) => applyAndRefresh({ showIllustrations: e.target.checked }, true));
+  el.querySelector('#stnr-set-collapse-images').addEventListener('change', (e) => {
+    state.collapsedParas.clear();
+    applyAndRefresh({ collapseImages: e.target.checked }, true);
+  });
+  el.querySelector('#stnr-set-custom-colors').addEventListener('change', (e) => applyAndRefresh({ useCustomColors: e.target.checked }));
+  el.querySelector('#stnr-set-bg').addEventListener('input', (e) => applyAndRefresh({ customBg: e.target.value, useCustomColors: true }));
+  el.querySelector('#stnr-set-text').addEventListener('input', (e) => applyAndRefresh({ customText: e.target.value, useCustomColors: true }));
+
+  // Bookmarks add
+  el.querySelector('#stnr-btn-pane-add-bm').addEventListener('click', async () => {
+    const ch = state.chapters[state.currentIndex];
+    if (!ch) return;
+    const max = Math.max(0, scrollVp.scrollHeight - scrollVp.clientHeight);
+    await addBookmark({
+      chapterId: ch.chapterId,
+      chapterIndex: state.currentIndex,
+      chapterTitle: ch.title,
+      scrollTop: scrollVp.scrollTop,
+      scrollRatio: max > 0 ? scrollVp.scrollTop / max : 0,
+      excerpt: state.currentParagraphs.find((l) => l.trim().length > 0)?.slice(0, 88) || '',
     });
-  };
+    renderBookmarksPane();
+    showToast('已添加书签');
+  });
 
-  bindSetting('#stnr-set-font', 'change', (t) => ({ fontFamily: t.value }));
-  bindSetting('#stnr-set-font-size', 'input', (t) => ({ fontSize: Number(t.value) }));
-  bindSetting('#stnr-set-line-height', 'input', (t) => ({ lineHeight: Number(t.value) }));
-  bindSetting('#stnr-set-para-gap', 'input', (t) => ({ paragraphSpacing: Number(t.value) }));
-  bindSetting('#stnr-set-width', 'input', (t) => ({ contentWidth: Number(t.value) }));
-  bindSetting('#stnr-set-custom-colors', 'change', (t) => ({ useCustomColors: t.checked }));
-  bindSetting('#stnr-set-bg', 'input', (t) => ({ customBg: t.value, useCustomColors: true }));
-  bindSetting('#stnr-set-text', 'input', (t) => ({ customText: t.value, useCustomColors: true }));
-  bindSetting('#stnr-set-indent', 'change', (t) => ({ textIndent: t.checked }));
-  bindSetting('#stnr-set-show-illustrate', 'change', (t) => ({ showIllustrations: t.checked }));
+  // Selection modal ("选取正文")
+  el.querySelector('#stnr-select-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'stnr-select-modal') closeSelectionModal();
+  });
+  el.querySelector('#stnr-select-close').addEventListener('click', closeSelectionModal);
+  el.querySelector('#stnr-sel-preset-context').addEventListener('click', () => buildSelectionUnits('context'));
+  el.querySelector('#stnr-sel-preset-current').addEventListener('click', () => buildSelectionUnits('current'));
+  el.querySelector('#stnr-sel-preset-chapter').addEventListener('click', () => buildSelectionUnits('chapter'));
 
-  // BaiBai-Image generation
+  el.querySelector('#stnr-sel-copy').addEventListener('click', async () => {
+    const text = el.querySelector('#stnr-baibai-prompt').value;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制选中正文');
+    } catch {
+      showToast('复制失败，请手动选中复制');
+    }
+  });
+
+  el.querySelector('#stnr-sel-bookmark').addEventListener('click', async () => {
+    const ch = state.chapters[state.currentIndex];
+    if (!ch) return;
+    const excerpt = el.querySelector('#stnr-baibai-prompt').value.slice(0, 100);
+    await addBookmark({
+      chapterId: ch.chapterId,
+      chapterIndex: state.currentIndex,
+      chapterTitle: ch.title,
+      scrollTop: scrollVp.scrollTop,
+      scrollRatio: 0,
+      excerpt,
+    });
+    updateBookmarkCount();
+    showToast('已为选中段落添加书签');
+  });
+
   el.querySelector('#stnr-btn-baibai-generate').addEventListener('click', async () => {
     const ch = state.chapters[state.currentIndex];
     if (!ch) return;
     const msgEl = el.querySelector('#stnr-baibai-msg');
-    const prompt = el.querySelector('#stnr-baibai-prompt').value;
+    const prompt = el.querySelector('#stnr-baibai-prompt').value.trim();
     const charId = el.querySelector('#stnr-baibai-character').value;
+    const min = Math.min(state.selStart, state.selEnd);
+    const anchorParaIdx = state.selUnits[min]?.paraIdx ?? state.selAnchorIdx;
+    const btn = el.querySelector('#stnr-btn-baibai-generate');
+    btn.disabled = true;
     msgEl.textContent = '正在调用柏宝绘生成配图…';
     try {
       await generateChapterIllustration(
@@ -759,6 +1260,8 @@ function bindReaderEvents(el) {
           chapterId: ch.chapterId,
           chapterIndex: state.currentIndex,
           chapterTitle: ch.title,
+          paragraphIndex: anchorParaIdx,
+          rawSelection: getSelectedExcerptText() || prompt,
           prompt,
           characterIds: charId ? [charId] : [],
         },
@@ -768,18 +1271,50 @@ function bindReaderEvents(el) {
           },
         },
       );
-      msgEl.textContent = '配图已生成并关联到当前章节。';
-      renderChapterIllustrations(ch);
-      refreshBaiBaiPane(ch);
+      state.bookIllustrations = await getAllBookIllustrations();
+      el.querySelector('#stnr-gallery-btn-label').textContent =
+        `图库 (${state.bookIllustrations.filter((i) => i.dataUrl).length})`;
+      msgEl.textContent = '配图已生成并挂载在对应段落下方。';
+      await showChapter(state.currentIndex, { paragraphIndex: anchorParaIdx });
+      showToast('配图已生成');
     } catch (err) {
       msgEl.textContent = `生成失败：${err?.message || String(err)}`;
+    } finally {
+      btn.disabled = false;
     }
   });
 
-  // TXT Import modal controls
+  // Lightbox
+  el.querySelector('#stnr-lightbox').addEventListener('click', (e) => {
+    if (e.target.id === 'stnr-lightbox') closeLightbox();
+  });
+  el.querySelector('#stnr-lightbox-close').addEventListener('click', closeLightbox);
+  el.querySelector('#stnr-lightbox-jump').addEventListener('click', () => {
+    const ill = state.lightboxItem;
+    if (!ill) return;
+    closeLightbox();
+    closeDrawer();
+    const chIdx = state.chapters.findIndex((c) => c.chapterId === ill.chapterId);
+    showChapter(chIdx >= 0 ? chIdx : ill.chapterIndex || 0, {
+      paragraphIndex: typeof ill.paragraphIndex === 'number' ? ill.paragraphIndex : null,
+    });
+  });
+  el.querySelector('#stnr-lightbox-delete').addEventListener('click', async () => {
+    const ill = state.lightboxItem;
+    if (!ill) return;
+    await removeChapterIllustration(ill.chapterId, ill.id);
+    closeLightbox();
+    state.bookIllustrations = await getAllBookIllustrations();
+    el.querySelector('#stnr-gallery-btn-label').textContent =
+      `图库 (${state.bookIllustrations.filter((i) => i.dataUrl).length})`;
+    if (state.activeDrawer === 'gallery') renderGalleryPane();
+    await showChapter(state.currentIndex);
+    showToast('已删除配图');
+  });
+
+  // TXT Import modal
   el.querySelector('#stnr-import-close').addEventListener('click', closeImportModal);
   el.querySelector('#stnr-import-cancel').addEventListener('click', closeImportModal);
-
   const splitTextarea = el.querySelector('#stnr-split-textarea');
   const updateSplitOffset = () => {
     const pos = splitTextarea.selectionStart || 0;
@@ -792,12 +1327,11 @@ function bindReaderEvents(el) {
   el.querySelector('#stnr-split-apply').addEventListener('click', () => {
     if (state.splitTargetIndex === null || !state.importSession) return;
     const offset = splitTextarea.selectionStart || Math.floor(splitTextarea.value.length / 2);
-    const newTitle = el.querySelector('#stnr-split-new-title').value;
     state.importSession.chapters = splitChapterAtOffset(
       state.importSession.chapters,
       state.splitTargetIndex,
       offset,
-      newTitle,
+      el.querySelector('#stnr-split-new-title').value,
     );
     closeSplitEditor();
     renderImportPreview();
@@ -809,15 +1343,8 @@ function bindReaderEvents(el) {
     const customRegex = el.querySelector('#stnr-import-regex').value;
     try {
       const reloaded = await loadTxtSource(state.importSession.bytes, encoding, state.importSession.fileName);
-      const parsed = buildImportPreview(reloaded.text, {
-        patterns: DEFAULT_CHAPTER_PATTERNS,
-        customRegex,
-      });
-      state.importSession = {
-        ...reloaded,
-        chapters: parsed.chapters,
-        parseError: parsed.error,
-      };
+      const parsed = buildImportPreview(reloaded.text, { patterns: DEFAULT_CHAPTER_PATTERNS, customRegex });
+      state.importSession = { ...reloaded, chapters: parsed.chapters, parseError: parsed.error };
       renderImportPreview();
     } catch (err) {
       const errEl = el.querySelector('#stnr-import-error');
@@ -830,18 +1357,12 @@ function bindReaderEvents(el) {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const encoding = el.querySelector('#stnr-import-encoding').value;
-      const customRegex = el.querySelector('#stnr-import-regex').value;
-      const loaded = await loadTxtSource(file, encoding);
+      const loaded = await loadTxtSource(file, el.querySelector('#stnr-import-encoding').value);
       const parsed = buildImportPreview(loaded.text, {
         patterns: DEFAULT_CHAPTER_PATTERNS,
-        customRegex,
+        customRegex: el.querySelector('#stnr-import-regex').value,
       });
-      state.importSession = {
-        ...loaded,
-        chapters: parsed.chapters,
-        parseError: parsed.error,
-      };
+      state.importSession = { ...loaded, chapters: parsed.chapters, parseError: parsed.error };
       el.querySelector('#stnr-import-book-title').value = loaded.suggestedTitle;
       renderImportPreview();
     } catch (err) {
@@ -850,7 +1371,6 @@ function bindReaderEvents(el) {
       errEl.hidden = false;
     }
   });
-
   el.querySelector('#stnr-import-encoding').addEventListener('change', reparseSession);
   el.querySelector('#stnr-import-reparse').addEventListener('click', reparseSession);
 
@@ -866,9 +1386,8 @@ function bindReaderEvents(el) {
     errEl.hidden = true;
     progressWrap.hidden = false;
     confirmBtn.disabled = true;
-
     try {
-      const result = await commitImportToChat(
+      const res = await commitImportToChat(
         {
           chapters: state.importSession.chapters,
           bookTitle: el.querySelector('#stnr-import-book-title').value.trim() || state.importSession.suggestedTitle,
@@ -883,10 +1402,10 @@ function bindReaderEvents(el) {
           progressFill.style.width = `${p.percent}%`;
         },
       );
-      showToast(`导入完成：写入 ${result.importedCount} 章，跳过 ${result.skippedCount} 章`);
+      showToast(`导入完成：写入 ${res.importedCount} 章，跳过 ${res.skippedCount} 章`);
       closeImportModal();
       state.importSession = null;
-      reloadChaptersAndRestore();
+      await reloadBookAndRestore();
     } catch (err) {
       errEl.textContent = err?.message || String(err);
       errEl.hidden = false;
@@ -894,22 +1413,32 @@ function bindReaderEvents(el) {
     }
   });
 
-  // Keyboard shortcuts
+  // Resize listener for slide mode
+  window.addEventListener('resize', () => {
+    if (state.isOpen && ensureExtensionSettings().reader.pageTurnMode === 'slide') {
+      recomputeSlidePages();
+    }
+  });
+
+  // Keyboard navigation
   window.addEventListener('keydown', (e) => {
     if (!state.isOpen) return;
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
       return;
     }
     if (e.key === 'Escape') {
-      if (!el.querySelector('#stnr-import-modal').hidden) {
-        closeImportModal();
-      } else {
-        closeReader();
-      }
+      if (!el.querySelector('#stnr-lightbox').hidden) closeLightbox();
+      else if (!el.querySelector('#stnr-select-modal').hidden) closeSelectionModal();
+      else if (!el.querySelector('#stnr-import-modal').hidden) closeImportModal();
+      else if (state.activeDrawer) closeDrawer();
+      else if (state.menuVisible) setMenuVisible(false);
+      else closeReader();
     } else if (e.key === 'ArrowLeft') {
-      showChapter(state.currentIndex - 1);
+      if (ensureExtensionSettings().reader.pageTurnMode === 'slide') flipSlidePage(-1);
+      else showChapter(state.currentIndex - 1);
     } else if (e.key === 'ArrowRight') {
-      showChapter(state.currentIndex + 1);
+      if (ensureExtensionSettings().reader.pageTurnMode === 'slide') flipSlidePage(1);
+      else showChapter(state.currentIndex + 1);
     }
   });
 }
@@ -921,7 +1450,7 @@ function refreshExternalToolbarActions() {
   for (const action of listToolbarActions()) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'stnr-icon-btn';
+    btn.className = 'stnr-ghost-btn stnr-sm-btn';
     btn.textContent = action.label;
     btn.title = action.title || action.label;
     btn.addEventListener('click', () => {
@@ -944,7 +1473,7 @@ function showToast(message) {
   if (state.toastTimer) clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => {
     toast.hidden = true;
-  }, 2800);
+  }, 2400);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -952,10 +1481,11 @@ function showToast(message) {
 /* -------------------------------------------------------------------------- */
 
 globalThis.STNovelReader = {
-  version: '1.0.0',
+  version: '1.1.0',
   open: openReader,
   close: closeReader,
   openImportModal,
+  openSelectionModal,
   getSnapshot: () => ({
     isOpen: state.isOpen,
     chatKey: getCurrentChatKey(),
@@ -981,18 +1511,10 @@ globalThis.STNovelReader = {
   off,
 };
 
-/* -------------------------------------------------------------------------- */
-/* SillyTavern Bootstrapping                                                  */
-/* -------------------------------------------------------------------------- */
-
 function init() {
   registerAdapter(createBaiBaiAdapter());
-
   const ctx = getSTContext();
-  if (!ctx) {
-    console.warn('[st-novel-reader] SillyTavern context not ready yet.');
-    return;
-  }
+  if (!ctx) return;
 
   mountFloatingEntry();
   mountSettingsPanel({
@@ -1005,18 +1527,14 @@ function init() {
     if (events.CHAT_CHANGED) {
       ctx.eventSource.on(events.CHAT_CHANGED, () => {
         emit('chat:changed', { chatKey: getCurrentChatKey() });
-        if (state.isOpen) {
-          reloadChaptersAndRestore();
-        }
+        if (state.isOpen) reloadBookAndRestore();
       });
     }
-    if (events.MESSAGE_DELETED || events.MESSAGE_EDITED) {
-      const refresh = () => {
-        if (state.isOpen) reloadChaptersAndRestore();
-      };
-      if (events.MESSAGE_DELETED) ctx.eventSource.on(events.MESSAGE_DELETED, refresh);
-      if (events.MESSAGE_EDITED) ctx.eventSource.on(events.MESSAGE_EDITED, refresh);
-    }
+    const refresh = () => {
+      if (state.isOpen) reloadBookAndRestore();
+    };
+    if (events.MESSAGE_DELETED) ctx.eventSource.on(events.MESSAGE_DELETED, refresh);
+    if (events.MESSAGE_EDITED) ctx.eventSource.on(events.MESSAGE_EDITED, refresh);
   }
 }
 

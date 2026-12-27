@@ -71,26 +71,39 @@ declare module '@/st-novel-reader/modules/storage.js' {
   export const MODULE_NAME: string;
   export const EXTRA_KEY: string;
   export const SCHEMA_VERSION: number;
+  export type ReaderThemeKey =
+    | 'paper'
+    | 'parchment'
+    | 'linen'
+    | 'sage'
+    | 'sky'
+    | 'blush'
+    | 'charcoal'
+    | 'night'
+    | 'oled';
   export interface ReaderSettings {
-    theme: 'paper' | 'light' | 'sepia' | 'sage' | 'night';
-    fontFamily: 'serif-cn' | 'sans-cn' | 'system' | 'mono';
+    theme: ReaderThemeKey;
+    pageTurnMode: 'scroll' | 'slide';
+    fontFamily: 'serif-cn' | 'kai-cn' | 'sans-cn' | 'system' | 'mono';
     fontSize: number;
     lineHeight: number;
     paragraphSpacing: number;
     contentWidth: number;
+    horizontalPadding: number;
     textIndent: boolean;
     customBg: string;
     customText: string;
     useCustomColors: boolean;
     autoRestoreProgress: boolean;
     showIllustrations: boolean;
+    collapseImages: boolean;
     showEntryButton: boolean;
     writeLegacyMarker: boolean;
     suppressChatDomDuringImport: boolean;
   }
   export const DEFAULT_READER_SETTINGS: ReaderSettings;
   export const THEME_PRESETS: Record<
-    string,
+    ReaderThemeKey | string,
     { label: string; bg: string; surface: string; text: string; muted: string; border: string; accent: string; dark: boolean }
   >;
   export function getSTContext(): any;
@@ -207,6 +220,8 @@ declare module '@/st-novel-reader/modules/baibai-image.js' {
       chapterId: string;
       chapterIndex: number;
       chapterTitle: string;
+      paragraphIndex?: number | null;
+      rawSelection?: string;
       prompt: string;
       characterIds?: string[];
       aspectRatio?: string;
@@ -215,6 +230,7 @@ declare module '@/st-novel-reader/modules/baibai-image.js' {
     ctx?: any,
   ): Promise<{ record: any; dataUrl: string }>;
   export function getChapterIllustrations(chapterId: string, ctx?: any): Promise<Array<any>>;
+  export function getAllBookIllustrations(ctx?: any): Promise<Array<any>>;
   export function removeChapterIllustration(chapterId: string, illustrationId: string, ctx?: any): Promise<boolean>;
 }
 

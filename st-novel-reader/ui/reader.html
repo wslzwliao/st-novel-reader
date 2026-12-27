@@ -1,217 +1,302 @@
 <div id="stnr-root" class="stnr-root" hidden role="dialog" aria-modal="true" aria-label="ST Novel Reader 小说阅读器">
-  <div class="stnr-shell">
-    <!-- Top minimal archival bar -->
-    <header class="stnr-topbar">
-      <div class="stnr-topbar-left">
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-toggle-toc" title="章节目录" aria-label="章节目录">
-          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-          <span>目录</span>
+  <!-- Main full-screen reading canvas (zero permanent chrome, yuedu-style) -->
+  <div class="stnr-canvas" id="stnr-canvas">
+    <!-- Scroll mode viewport -->
+    <div class="stnr-scroll-viewport" id="stnr-scroll-viewport">
+      <article class="stnr-article" id="stnr-article">
+        <header class="stnr-chapter-header" id="stnr-chapter-header">
+          <div class="stnr-chapter-meta" id="stnr-chapter-meta"></div>
+          <h1 class="stnr-chapter-title" id="stnr-chapter-title"></h1>
+        </header>
+        <!-- Chapter-level legacy illustrations (without paragraphIndex) -->
+        <section class="stnr-illustrations" id="stnr-chapter-illustrations" hidden></section>
+        <!-- Verbatim paragraphs (click/dblclick supported, pure textContent) -->
+        <div class="stnr-paragraphs" id="stnr-paragraphs"></div>
+      </article>
+    </div>
+
+    <!-- Paginated slide mode viewport -->
+    <div class="stnr-slide-viewport" id="stnr-slide-viewport" hidden>
+      <div class="stnr-slide-columns" id="stnr-slide-columns"></div>
+    </div>
+
+    <!-- Editorial Empty state -->
+    <div class="stnr-empty-state" id="stnr-empty-state" hidden>
+      <div class="stnr-empty-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+      </div>
+      <h2 class="stnr-empty-title">当前角色聊天中暂无小说章节</h2>
+      <p class="stnr-empty-desc">一本书对应一个专门的 SillyTavern 角色聊天。导入本地 TXT 文件后，正文会完整保存在聊天记录中，双击任意段落即可选段配图、复制或添加书签。</p>
+      <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-lg" id="stnr-btn-empty-import">导入本地 TXT 小说</button>
+    </div>
+
+    <!-- Subtle bottom status line when menus are hidden (yuedu signature) -->
+    <div class="stnr-status-line" id="stnr-status-line">
+      <span class="stnr-status-title" id="stnr-status-title"></span>
+      <span class="stnr-status-progress stnr-num" id="stnr-status-progress"></span>
+    </div>
+  </div>
+
+  <!-- Floating Top Overlay Header (toggled by single tap in center) -->
+  <header class="stnr-overlay-top" id="stnr-overlay-top" aria-hidden="true">
+    <div class="stnr-overlay-top-inner">
+      <div class="stnr-overlay-left">
+        <button type="button" class="stnr-ghost-btn" id="stnr-btn-close" title="返回酒馆">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+          <span>返回</span>
         </button>
-        <span class="stnr-book-title" id="stnr-book-title">未加载书籍</span>
+        <div class="stnr-overlay-book">
+          <div class="stnr-overlay-book-title" id="stnr-book-title">未加载书籍</div>
+          <div class="stnr-overlay-book-sub stnr-num" id="stnr-current-chapter-indicator">0 / 0 章</div>
+        </div>
       </div>
 
-      <div class="stnr-topbar-center" id="stnr-current-chapter-indicator">第 0 / 0 章 · 0%</div>
-
-      <div class="stnr-topbar-right">
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-import" title="导入 TXT 小说">
-          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      <div class="stnr-overlay-right">
+        <button type="button" class="stnr-ghost-btn" id="stnr-btn-import" title="导入 TXT 小说">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <span class="stnr-hide-sm">导入</span>
         </button>
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-add-bookmark" title="在当前位置添加书签">
-          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
-          <span class="stnr-hide-sm">书签</span>
-        </button>
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-open-bookmarks" title="书签列表">
-          <span id="stnr-bookmark-count-label">列表(0)</span>
-        </button>
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-open-illustrate" title="章节配图（柏宝绘）">
-          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-          <span class="stnr-hide-sm">配图</span>
-        </button>
-        <button type="button" class="stnr-icon-btn" id="stnr-btn-toggle-settings" title="阅读设置">
-          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-          <span class="stnr-hide-sm">设置</span>
+        <button type="button" class="stnr-ghost-btn" id="stnr-btn-open-bookmarks" title="书签列表">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+          <span id="stnr-bm-btn-label" class="stnr-num">书签(0)</span>
         </button>
         <div id="stnr-ext-actions" class="stnr-ext-actions"></div>
-        <button type="button" class="stnr-icon-btn stnr-btn-close" id="stnr-btn-close" title="退出阅读器">
-          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-          <span class="stnr-hide-sm">退出</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Floating Bottom Overlay Menu (toggled by single tap in center, yuedu 4-action layout) -->
+  <footer class="stnr-overlay-bottom" id="stnr-overlay-bottom" aria-hidden="true">
+    <div class="stnr-overlay-bottom-inner">
+      <div class="stnr-slider-row">
+        <button type="button" class="stnr-ghost-btn stnr-sm-btn" id="stnr-btn-prev">上一章</button>
+        <input type="range" class="stnr-progress-slider" id="stnr-progress-slider" min="0" max="100" value="0" aria-label="本章阅读进度" />
+        <span class="stnr-slider-label stnr-num" id="stnr-progress-text">0%</span>
+        <button type="button" class="stnr-ghost-btn stnr-sm-btn" id="stnr-btn-next">下一章</button>
+      </div>
+
+      <div class="stnr-action-grid">
+        <button type="button" class="stnr-action-item" id="stnr-btn-drawer-toc">
+          <svg class="stnr-svg-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          <span>目录</span>
+        </button>
+        <button type="button" class="stnr-action-item is-accent" id="stnr-btn-open-select">
+          <svg class="stnr-svg-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z"/></svg>
+          <span>生图</span>
+        </button>
+        <button type="button" class="stnr-action-item" id="stnr-btn-drawer-settings">
+          <svg class="stnr-svg-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          <span>设置</span>
+        </button>
+        <button type="button" class="stnr-action-item" id="stnr-btn-drawer-gallery">
+          <svg class="stnr-svg-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          <span id="stnr-gallery-btn-label" class="stnr-num">图库 (0)</span>
         </button>
       </div>
-    </header>
+    </div>
+  </footer>
 
-    <!-- Main workspace -->
-    <div class="stnr-workspace">
-      <!-- Left TOC Drawer -->
-      <aside class="stnr-sidebar stnr-sidebar-left" id="stnr-toc-drawer" aria-label="章节目录">
-        <div class="stnr-sidebar-header">
-          <h2 class="stnr-sidebar-title" id="stnr-toc-header-title">章节目录（0）</h2>
-          <button type="button" class="stnr-text-btn" id="stnr-btn-close-toc">收起</button>
-        </div>
+  <!-- Slide-up Bottom Sheet / Side Drawer (TOC / Settings / Gallery / Bookmarks) -->
+  <div class="stnr-drawer-backdrop" id="stnr-drawer-backdrop" hidden>
+    <div class="stnr-sheet" id="stnr-sheet" role="dialog" aria-modal="true">
+      <div class="stnr-sheet-handle" aria-hidden="true"></div>
+      <div class="stnr-sheet-header">
+        <h2 class="stnr-sheet-title" id="stnr-drawer-title">章节目录</h2>
+        <button type="button" class="stnr-ghost-btn stnr-sm-btn" id="stnr-btn-close-drawer" aria-label="关闭面板">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <!-- TOC Pane -->
+      <div class="stnr-sheet-pane" id="stnr-pane-toc" hidden>
         <div class="stnr-toc-controls">
-          <input type="search" id="stnr-toc-search" class="stnr-input" placeholder="搜索章节标题…" />
+          <input type="search" id="stnr-toc-search" class="stnr-input" placeholder="筛选章节标题…" />
           <div class="stnr-toc-jump">
-            <input type="number" id="stnr-jump-input" class="stnr-input" min="1" placeholder="序号" />
+            <input type="number" id="stnr-jump-input" class="stnr-input" min="1" placeholder="章节序号" />
             <button type="button" class="stnr-btn" id="stnr-btn-jump">跳转</button>
           </div>
         </div>
-        <nav class="stnr-toc-list" id="stnr-toc-list" aria-label="章节列表"></nav>
-      </aside>
+        <nav class="stnr-toc-list" id="stnr-toc-list"></nav>
+      </div>
 
-      <!-- Center Reading Canvas -->
-      <main class="stnr-main" id="stnr-scroll-viewport">
-        <article class="stnr-article" id="stnr-article">
-          <header class="stnr-chapter-header" id="stnr-chapter-header">
-            <div class="stnr-chapter-meta" id="stnr-chapter-meta"></div>
-            <h1 class="stnr-chapter-title" id="stnr-chapter-title"></h1>
-          </header>
-
-          <!-- Optional Chapter Illustrations (from ST-BaiBai-Image metadata) -->
-          <section class="stnr-illustrations" id="stnr-illustrations" hidden></section>
-
-          <!-- Verbatim chapter body rendered with textContent only -->
-          <div class="stnr-content" id="stnr-chapter-content"></div>
-
-          <!-- Editorial Empty state -->
-          <div class="stnr-empty-state" id="stnr-empty-state" hidden>
-            <div class="stnr-empty-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
-            </div>
-            <h2 class="stnr-empty-title">当前角色聊天中暂无小说章节</h2>
-            <p class="stnr-empty-desc">一本书对应一个专门的 SillyTavern 角色聊天。点击下方按钮导入本地 TXT 文件，阅读器会自动识别章节并将原文完整写入聊天记录，不混入任何元数据。</p>
-            <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-lg" id="stnr-btn-empty-import">导入本地 TXT 小说</button>
+      <!-- Settings Pane (yuedu layout: flip mode + 9 theme swatches + steppers) -->
+      <div class="stnr-sheet-pane stnr-sheet-scroll" id="stnr-pane-settings" hidden>
+        <div class="stnr-field">
+          <div class="stnr-field-label">翻页样式</div>
+          <div class="stnr-mode-grid">
+            <button type="button" class="stnr-mode-card" data-mode="scroll">
+              <strong>上下滚动</strong>
+              <span>连贯长文滚动</span>
+            </button>
+            <button type="button" class="stnr-mode-card" data-mode="slide">
+              <strong>滑动翻页</strong>
+              <span>左右点击 / 滑屏</span>
+            </button>
           </div>
-
-          <!-- Bottom chapter navigation -->
-          <footer class="stnr-chapter-nav" id="stnr-chapter-nav">
-            <button type="button" class="stnr-btn stnr-nav-btn" id="stnr-btn-prev">
-              <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
-              <span>上一章</span>
-            </button>
-            <span class="stnr-progress-text" id="stnr-progress-text">阅读进度 0%</span>
-            <button type="button" class="stnr-btn stnr-nav-btn" id="stnr-btn-next">
-              <span>下一章</span>
-              <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
-            </button>
-          </footer>
-        </article>
-      </main>
-
-      <!-- Right Drawer (Settings / Bookmarks / Illustrations) -->
-      <aside class="stnr-sidebar stnr-sidebar-right" id="stnr-right-drawer" hidden aria-label="侧边面板">
-        <div class="stnr-sidebar-header">
-          <h2 class="stnr-sidebar-title" id="stnr-right-title">阅读排版设置</h2>
-          <button type="button" class="stnr-text-btn" id="stnr-btn-close-right">收起</button>
         </div>
 
-        <!-- Settings pane -->
-        <div class="stnr-drawer-body" id="stnr-pane-settings">
-          <div class="stnr-field">
-            <label>主题（含日间 / 夜间）</label>
-            <div class="stnr-theme-grid" id="stnr-theme-buttons">
-              <button type="button" class="stnr-theme-chip" data-theme="paper" style="background:#f6f2ea;color:#24201b;border-color:#dfd6c5">暖纸</button>
-              <button type="button" class="stnr-theme-chip" data-theme="light" style="background:#ffffff;color:#1c1917;border-color:#e5e5e4">纯白</button>
-              <button type="button" class="stnr-theme-chip" data-theme="sepia" style="background:#efe4cc;color:#3b2f21;border-color:#d5c4a1">羊皮</button>
-              <button type="button" class="stnr-theme-chip" data-theme="sage" style="background:#e6efe5;color:#1f2d21;border-color:#c7d8c5">护眼</button>
-              <button type="button" class="stnr-theme-chip" data-theme="night" style="background:#151619;color:#d8d5cf;border-color:#2e3138">夜间</button>
+        <div class="stnr-field">
+          <div class="stnr-field-label">背景颜色</div>
+          <div class="stnr-theme-grid" id="stnr-theme-buttons">
+            <button type="button" class="stnr-theme-chip" data-theme="paper"><span class="stnr-swatch" style="background:#faf9f6"></span>纸白</button>
+            <button type="button" class="stnr-theme-chip" data-theme="parchment"><span class="stnr-swatch" style="background:#f3ecdc"></span>羊皮</button>
+            <button type="button" class="stnr-theme-chip" data-theme="linen"><span class="stnr-swatch" style="background:#f5ebe0"></span>亚麻</button>
+            <button type="button" class="stnr-theme-chip" data-theme="sage"><span class="stnr-swatch" style="background:#eaf0e8"></span>护眼</button>
+            <button type="button" class="stnr-theme-chip" data-theme="sky"><span class="stnr-swatch" style="background:#e7f0f7"></span>淡蓝</button>
+            <button type="button" class="stnr-theme-chip" data-theme="blush"><span class="stnr-swatch" style="background:#f6eaee"></span>浅粉</button>
+            <button type="button" class="stnr-theme-chip" data-theme="charcoal"><span class="stnr-swatch" style="background:#26282c"></span>石墨</button>
+            <button type="button" class="stnr-theme-chip" data-theme="night"><span class="stnr-swatch" style="background:#16181c"></span>夜间</button>
+            <button type="button" class="stnr-theme-chip" data-theme="oled"><span class="stnr-swatch" style="background:#000000"></span>纯黑</button>
+          </div>
+        </div>
+
+        <div class="stnr-field">
+          <div class="stnr-field-label">字体</div>
+          <div class="stnr-font-grid" id="stnr-font-buttons">
+            <button type="button" class="stnr-font-chip" data-font="serif-cn">宋体</button>
+            <button type="button" class="stnr-font-chip" data-font="kai-cn">楷体</button>
+            <button type="button" class="stnr-font-chip" data-font="sans-cn">黑体</button>
+            <button type="button" class="stnr-font-chip" data-font="system">系统</button>
+          </div>
+        </div>
+
+        <div class="stnr-stepper-list">
+          <div class="stnr-stepper-row">
+            <span>字号</span>
+            <div class="stnr-stepper">
+              <button type="button" data-step-target="fontSize" data-step-delta="-1">−</button>
+              <span class="stnr-num" id="stnr-val-font-size">18px</span>
+              <button type="button" data-step-target="fontSize" data-step-delta="1">＋</button>
             </div>
           </div>
-
-          <div class="stnr-field">
-            <label for="stnr-set-font">字体</label>
-            <select id="stnr-set-font" class="stnr-input">
-              <option value="serif-cn">宋体 / 衬线（推荐长文）</option>
-              <option value="sans-cn">黑体 / 无衬线</option>
-              <option value="system">系统默认字体</option>
-              <option value="mono">等宽字体</option>
-            </select>
+          <div class="stnr-stepper-row">
+            <span>行间距</span>
+            <div class="stnr-stepper">
+              <button type="button" data-step-target="lineHeight" data-step-delta="-0.1">−</button>
+              <span class="stnr-num" id="stnr-val-line-height">1.9</span>
+              <button type="button" data-step-target="lineHeight" data-step-delta="0.1">＋</button>
+            </div>
           </div>
-
-          <div class="stnr-field">
-            <label for="stnr-set-font-size"><span>字号</span><span class="stnr-num" id="stnr-val-font-size">18px</span></label>
-            <input type="range" class="stnr-range" id="stnr-set-font-size" min="14" max="30" step="1" />
+          <div class="stnr-stepper-row">
+            <span>段落间距</span>
+            <div class="stnr-stepper">
+              <button type="button" data-step-target="paragraphSpacing" data-step-delta="-2">−</button>
+              <span class="stnr-num" id="stnr-val-para-gap">16px</span>
+              <button type="button" data-step-target="paragraphSpacing" data-step-delta="2">＋</button>
+            </div>
           </div>
-
-          <div class="stnr-field">
-            <label for="stnr-set-line-height"><span>行间距</span><span class="stnr-num" id="stnr-val-line-height">1.9</span></label>
-            <input type="range" class="stnr-range" id="stnr-set-line-height" min="1.3" max="2.6" step="0.1" />
+          <div class="stnr-stepper-row">
+            <span>阅读宽度</span>
+            <div class="stnr-stepper">
+              <button type="button" data-step-target="contentWidth" data-step-delta="-40">−</button>
+              <span class="stnr-num" id="stnr-val-width">740px</span>
+              <button type="button" data-step-target="contentWidth" data-step-delta="40">＋</button>
+            </div>
           </div>
+        </div>
 
-          <div class="stnr-field">
-            <label for="stnr-set-para-gap"><span>段落间距</span><span class="stnr-num" id="stnr-val-para-gap">16px</span></label>
-            <input type="range" class="stnr-range" id="stnr-set-para-gap" min="4" max="36" step="2" />
-          </div>
-
-          <div class="stnr-field">
-            <label for="stnr-set-width"><span>阅读区域宽度</span><span class="stnr-num" id="stnr-val-width">740px</span></label>
-            <input type="range" class="stnr-range" id="stnr-set-width" min="520" max="1080" step="20" />
-          </div>
-
-          <label class="stnr-field-row" for="stnr-set-custom-colors">
-            <span>启用自定义背景与文字色</span>
-            <input type="checkbox" class="stnr-checkbox" id="stnr-set-custom-colors" />
-          </label>
-
-          <div class="stnr-color-pair">
-            <label class="stnr-color-box"><span>背景</span><input type="color" id="stnr-set-bg" value="#f6f2ea" /></label>
-            <label class="stnr-color-box"><span>文字</span><input type="color" id="stnr-set-text" value="#24201b" /></label>
-          </div>
-
-          <label class="stnr-field-row" for="stnr-set-indent">
+        <div class="stnr-toggle-list">
+          <label class="stnr-field-row">
             <span>段首缩进两字符</span>
             <input type="checkbox" class="stnr-checkbox" id="stnr-set-indent" />
           </label>
-
-          <label class="stnr-field-row" for="stnr-set-show-illustrate">
-            <span>正文上方展示章节配图</span>
+          <label class="stnr-field-row">
+            <span>正文内展示章节配图</span>
             <input type="checkbox" class="stnr-checkbox" id="stnr-set-show-illustrate" />
+          </label>
+          <label class="stnr-field-row">
+            <span>默认折叠段下配图</span>
+            <input type="checkbox" class="stnr-checkbox" id="stnr-set-collapse-images" />
+          </label>
+          <label class="stnr-field-row">
+            <span>启用自定义背景/文字色</span>
+            <input type="checkbox" class="stnr-checkbox" id="stnr-set-custom-colors" />
           </label>
         </div>
 
-        <!-- Bookmarks pane -->
-        <div class="stnr-drawer-body" id="stnr-pane-bookmarks" hidden>
-          <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-block" id="stnr-btn-pane-add-bm">在当前阅读位置添加书签</button>
-          <div class="stnr-bookmark-list" id="stnr-bookmark-list"></div>
+        <div class="stnr-color-pair">
+          <label class="stnr-color-box"><span>背景</span><input type="color" id="stnr-set-bg" value="#f3ecdc" /></label>
+          <label class="stnr-color-box"><span>文字</span><input type="color" id="stnr-set-text" value="#2c2419" /></label>
         </div>
+      </div>
 
-        <!-- ST-BaiBai-Image pane -->
-        <div class="stnr-drawer-body" id="stnr-pane-illustrate" hidden>
-          <div class="stnr-integration-card">
-            <div class="stnr-integration-title">柏宝绘 (ST-BaiBai-Image)</div>
-            <div class="stnr-integration-status" id="stnr-baibai-status">检测中…</div>
-          </div>
-          <div class="stnr-field">
-            <label for="stnr-baibai-prompt">场景提示词</label>
-            <textarea id="stnr-baibai-prompt" class="stnr-input stnr-textarea" rows="4" placeholder="可基于当前章节内容编写场景描述…"></textarea>
-          </div>
-          <div class="stnr-field">
-            <label for="stnr-baibai-character">角色参考（可选）</label>
-            <select id="stnr-baibai-character" class="stnr-input">
-              <option value="">不指定角色</option>
-            </select>
-          </div>
-          <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-block" id="stnr-btn-baibai-generate">为当前章节生成配图</button>
-          <div class="stnr-integration-msg" id="stnr-baibai-msg"></div>
-          <div class="stnr-illustrate-gallery" id="stnr-baibai-gallery"></div>
-        </div>
-      </aside>
+      <!-- Book Gallery Pane -->
+      <div class="stnr-sheet-pane stnr-sheet-scroll" id="stnr-pane-gallery" hidden>
+        <div class="stnr-gallery-grid" id="stnr-gallery-grid"></div>
+      </div>
+
+      <!-- Bookmarks Pane -->
+      <div class="stnr-sheet-pane stnr-sheet-scroll" id="stnr-pane-bookmarks" hidden>
+        <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-block" id="stnr-btn-pane-add-bm">在当前位置添加书签</button>
+        <div class="stnr-bookmark-list" id="stnr-bookmark-list"></div>
+      </div>
     </div>
+  </div>
 
-    <!-- Thin reading progress line -->
-    <div class="stnr-progress-bar"><div class="stnr-progress-fill" id="stnr-progress-fill"></div></div>
+  <!-- Double-Click / Double-Tap Paragraph Selection Modal (yuedu signature "选取正文") -->
+  <div class="stnr-modal-backdrop" id="stnr-select-modal" hidden>
+    <div class="stnr-sheet stnr-select-sheet" role="dialog" aria-label="选取正文">
+      <div class="stnr-sheet-handle" aria-hidden="true"></div>
+      <div class="stnr-sheet-header">
+        <div>
+          <h2 class="stnr-sheet-title">选取正文</h2>
+          <p class="stnr-sheet-sub stnr-num" id="stnr-select-summary">点击段落可扩展或缩小选取范围 · 已选 0 字</p>
+        </div>
+        <button type="button" class="stnr-ghost-btn stnr-sm-btn" id="stnr-select-close" aria-label="关闭">
+          <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="stnr-select-quickbar">
+        <button type="button" class="stnr-pill-btn" id="stnr-sel-preset-context">上下文范围</button>
+        <button type="button" class="stnr-pill-btn" id="stnr-sel-preset-current">当前段</button>
+        <button type="button" class="stnr-pill-btn" id="stnr-sel-preset-chapter">全章</button>
+        <span class="stnr-baibai-badge" id="stnr-baibai-status">柏宝绘：检测中…</span>
+      </div>
+
+      <div class="stnr-select-units" id="stnr-select-units"></div>
+
+      <div class="stnr-select-prompt-area">
+        <div class="stnr-select-row">
+          <select id="stnr-baibai-character" class="stnr-input">
+            <option value="">不指定角色参考</option>
+          </select>
+          <button type="button" class="stnr-btn" id="stnr-sel-copy">复制</button>
+          <button type="button" class="stnr-btn" id="stnr-sel-bookmark">加书签</button>
+        </div>
+        <textarea id="stnr-baibai-prompt" class="stnr-input stnr-textarea" rows="3" placeholder="可直接编辑发给柏宝绘的场景提示词…"></textarea>
+        <div class="stnr-integration-msg" id="stnr-baibai-msg"></div>
+        <button type="button" class="stnr-btn stnr-btn-primary stnr-btn-block" id="stnr-btn-baibai-generate">用选中正文调用柏宝绘配图</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Illustration Lightbox -->
+  <div class="stnr-modal-backdrop stnr-lightbox-backdrop" id="stnr-lightbox" hidden>
+    <div class="stnr-lightbox-card">
+      <img id="stnr-lightbox-img" alt="章节插图预览" />
+      <div class="stnr-lightbox-meta">
+        <div class="stnr-lightbox-prompt" id="stnr-lightbox-prompt"></div>
+        <div class="stnr-lightbox-actions">
+          <button type="button" class="stnr-btn" id="stnr-lightbox-jump">回跳段落</button>
+          <button type="button" class="stnr-btn" id="stnr-lightbox-delete">删除配图</button>
+          <button type="button" class="stnr-btn stnr-btn-primary" id="stnr-lightbox-close">关闭</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- TXT Import Modal -->
   <div class="stnr-modal-backdrop" id="stnr-import-modal" hidden>
     <div class="stnr-modal" role="dialog" aria-label="导入 TXT 小说">
-      <div class="stnr-modal-header">
-        <h2>导入本地 TXT 小说</h2>
-        <button type="button" class="stnr-text-btn" id="stnr-import-close">关闭</button>
+      <div class="stnr-sheet-header">
+        <h2 class="stnr-sheet-title">导入本地 TXT 小说</h2>
+        <button type="button" class="stnr-ghost-btn stnr-sm-btn" id="stnr-import-close">关闭</button>
       </div>
       <div class="stnr-modal-body">
         <div class="stnr-import-controls">
           <label class="stnr-file-label">
-            <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <svg class="stnr-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
             <span>选择本地 .txt 文件</span>
             <input type="file" id="stnr-import-file" accept=".txt,text/plain" />
           </label>

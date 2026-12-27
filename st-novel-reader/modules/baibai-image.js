@@ -157,6 +157,8 @@ export async function generateChapterIllustration(
     chapterId,
     chapterIndex,
     chapterTitle,
+    paragraphIndex = null,
+    rawSelection = '',
     prompt,
     negativePrompt = '',
     characterIds = [],
@@ -219,6 +221,8 @@ export async function generateChapterIllustration(
     chapterId,
     chapterIndex,
     chapterTitle,
+    paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null,
+    rawSelection: String(rawSelection || options.prompt).slice(0, 300),
     prompt: options.prompt,
     characterIds: options.characterIds,
     provider: BAIBAI_ADAPTER_ID,
@@ -260,6 +264,28 @@ export async function getChapterIllustrations(chapterId, ctx = getSTContext()) {
     });
   }
   return resolved;
+}
+
+/**
+ * Load all stored illustration metadata + resolved dataUrls across the entire book.
+ */
+export async function getAllBookIllustrations(ctx = getSTContext()) {
+  const bookMeta = ensureBookMetadata(ctx);
+  const map = bookMeta.illustrations || {};
+  const all = [];
+  for (const [chapterId, list] of Object.entries(map)) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const asset = await getMediaAsset(item.assetId);
+      all.push({
+        ...item,
+        chapterId: item.chapterId || chapterId,
+        dataUrl: asset?.dataUrl || null,
+      });
+    }
+  }
+  all.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  return all;
 }
 
 /**
