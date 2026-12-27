@@ -30,6 +30,7 @@ import {
   getAvailableImageProviders,
   getChapterIllustrations,
   getPendingGenerationCount,
+  getProviderInventory,
   registerImageProvider,
   removeChapterIllustration,
 } from './modules/image-provider.js';
@@ -1676,33 +1677,49 @@ function syncAllSettingsControls(reader) {
   if (bgModeChk) bgModeChk.checked = reader.backgroundGenerate !== false;
 }
 
-function populateProviderSelect(selectEl) {
+function populateProviderSelect(selectEl, channel = 'single') {
   if (!selectEl) return;
-  const activeId = ensureExtensionSettings().reader.activeImageAdapterId || 'auto';
+  const reader = ensureExtensionSettings().reader;
+  const isChapter = channel === 'chapter';
+  const activeId = isChapter
+    ? reader.chapterImageAdapterId || 'same'
+    : reader.activeImageAdapterId || 'auto';
   const providers = getAvailableImageProviders();
   selectEl.textContent = '';
 
+  if (isChapter) {
+    const sameOpt = document.createElement('option');
+    sameOpt.value = 'same';
+    sameOpt.textContent = '跟随单图通道';
+    selectEl.appendChild(sameOpt);
+  }
+
   const autoOpt = document.createElement('option');
   autoOpt.value = 'auto';
-  autoOpt.textContent = providers.length ? '自动选择首个可用插件' : '自动（当前无可用插件）';
+  const usable = providers.filter((p) => p.available && p.kind !== 'custom-slash');
+  autoOpt.textContent = usable.length ? '自动选择首个可用插件 / 命令' : '自动（当前无可用插件）';
   selectEl.appendChild(autoOpt);
 
   for (const p of providers) {
+    // Show matching custom channel option cleanly
+    if (isChapter && p.id === 'custom:single') continue;
+    if (!isChapter && p.id === 'custom:chapter') continue;
     const opt = document.createElement('option');
     opt.value = p.id;
-    opt.textContent = `${p.name}${p.available ? '' : '（不可用）'}`;
+    const tag = p.kind === 'slash' ? '命令' : p.kind === 'custom-slash' ? '自定义' : 'JS';
+    opt.textContent = `[${tag}] ${p.name}${p.available ? '' : '（待配置）'}`;
     selectEl.appendChild(opt);
   }
 
   const noneOpt = document.createElement('option');
   noneOpt.value = 'none';
-  noneOpt.textContent = '禁用生图插件';
+  noneOpt.textContent = isChapter ? '禁用整章多图通道' : '禁用单图通道';
   selectEl.appendChild(noneOpt);
 
   if ([...selectEl.options].some((o) => o.value === activeId)) {
     selectEl.value = activeId;
   } else {
-    selectEl.value = 'auto';
+    selectEl.value = isChapter ? 'same' : 'auto';
   }
 }
 
@@ -1732,16 +1749,45 @@ function renderCharacterChips(container, chars, selectedSet, onToggle) {
 }
 
 async function refreshHubProvidersUI() {
-  const sel = rootEl.querySelector('#stnr-hub-provider-select');
-  const statusEl = rootEl.querySelector('#stnr-hub-provider-status');
+  const singleSel = rootEl.querySelector('#stnr-hub-provider-select');
+  const chapterSel = rootEl.querySelector('#stnr-hub-chapter-provider-select');
+  const singleStatusEl = rootEl.querySelector('#stnr-hub-provider-status');
+  const chapterStatusEl = rootEl.querySelector('#stnr-hub-chapter-provider-status');
+  const invHint = rootEl.querySelector('#stnr-hub-inventory-hint');
+  const singleCmdInp = rootEl.querySelector('#stnr-hub-custom-single-cmd');
+  const chapterCmdInp = rootEl.querySelector('#stnr-hub-custom-chapter-cmd');
+  const datalist = rootEl.querySelector('#stnr-all-slash-cmds');
   const charBox = rootEl.querySelector('#stnr-hub-default-chars');
-  populateProviderSelect(sel);
+  const reader = ensureExtensionSettings().reader;
 
-  const status = await getActiveProviderStatus();
-  statusEl.textContent = status.label;
+  populateProviderSelect(singleSel, 'single');
+  populateProviderSelect(chapterSel, 'chapter');
 
-  const chars = await getActiveProviderCharacters();
-  const defaults = new Set(ensureExtensionSettings().reader.defaultCharacterIds || []);
+  if (singleCmdInp) singleCmdInp.value = reader.customSingleCommand || '';
+  if (chapterCmdInp) chapterCmdInp.value = reader.customChapterCommand || '';
+
+  const inv = getProviderInventory();
+  if (datalist) {
+    datalist.textContent = '';
+    for (const cmd of inv.allSlashCommands) {
+      const opt = document.createElement('option');
+      opt.value = `/${cmd.name} {{prompt}}`;
+      opt.label = cmd.help || `/${cmd.name}`;
+      datalist.appendChild(opt);
+    }
+  }
+  if (invHint) {
+    invHint.textContent = `已检测到 ${inv.jsCount} 个 JS 接口插件 · ${inv.slashCount} 个生图斜杠命令 · 共 ${inv.allSlashCommands.length} 个酒馆斜杠命令可用于自定义补全。`;
+  }
+
+  const singleStatus = await getActiveProviderStatus(null, undefined, 'single');
+  if (singleStatusEl) singleStatusEl.textContent = singleStatus.label;
+
+  const chapterStatus = await getActiveProviderStatus(null, undefined, 'chapter');
+  if (chapterStatusEl) chapterStatusEl.textContent = chapterStatus.label;
+
+  const chars = await getActiveProviderCharacters(null, undefined, 'single');
+  const defaults = new Set(reader.defaultCharacterIds || []);
   renderCharacterChips(charBox, chars, defaults, (nextIds) => {
     updateReaderSettings({ defaultCharacterIds: nextIds });
   });
@@ -1877,18 +1923,30 @@ export async function openSelectionModal(opts = null) {
   await refreshSelectionProviderStatus();
 }
 
+function getCurrentSelectionChannel() {
+  return state.selPreset === 'chapter' ? 'chapter' : 'single';
+}
+
 async function refreshSelectionProviderStatus() {
+  const channel = getCurrentSelectionChannel();
+  const badge = rootEl.querySelector('#stnr-sel-channel-badge');
   const sel = rootEl.querySelector('#stnr-img-provider-select');
   const statusEl = rootEl.querySelector('#stnr-img-provider-status');
   const genBtn = rootEl.querySelector('#stnr-btn-img-generate');
   const charBox = rootEl.querySelector('#stnr-sel-characters');
-  const preferredId = sel?.value || ensureExtensionSettings().reader.activeImageAdapterId || 'auto';
 
-  const status = await getActiveProviderStatus(preferredId);
+  if (badge) {
+    badge.textContent = channel === 'chapter' ? '整章/多图' : '单图通道';
+  }
+  populateProviderSelect(sel, channel);
+
+  const preferredId = sel?.value || null;
+  const status = await getActiveProviderStatus(preferredId, undefined, channel);
   statusEl.textContent = status.label;
   genBtn.disabled = !status.available;
+  genBtn.textContent = channel === 'chapter' ? '整章生成配图（多图）' : '生成单张配图';
 
-  state.selAvailableChars = await getActiveProviderCharacters(preferredId);
+  state.selAvailableChars = await getActiveProviderCharacters(preferredId, undefined, channel);
   renderCharacterChips(charBox, state.selAvailableChars, state.selCharIds);
 }
 
@@ -1945,6 +2003,7 @@ function buildSelectionUnits(preset, overridePrompt = '') {
   rootEl.querySelector('#stnr-sel-preset-chapter').classList.toggle('is-active', preset === 'chapter');
 
   renderSelectionUnits(overridePrompt);
+  refreshSelectionProviderStatus();
 }
 
 function getSelectedExcerptText() {
@@ -2206,13 +2265,25 @@ function bindEvents() {
     });
   });
 
-  // Hub provider selector & refresh
+  // Hub dual-channel provider selectors & custom slash command inputs
   el.querySelector('#stnr-hub-refresh-providers').addEventListener('click', () => {
     refreshHubProvidersUI();
-    showToast('已刷新生图插件列表');
+    showToast('已重新扫描 JS 插件与酒馆斜杠命令');
   });
   el.querySelector('#stnr-hub-provider-select').addEventListener('change', (e) => {
     updateReaderSettings({ activeImageAdapterId: e.target.value });
+    refreshHubProvidersUI();
+  });
+  el.querySelector('#stnr-hub-chapter-provider-select').addEventListener('change', (e) => {
+    updateReaderSettings({ chapterImageAdapterId: e.target.value });
+    refreshHubProvidersUI();
+  });
+  el.querySelector('#stnr-hub-custom-single-cmd').addEventListener('change', (e) => {
+    updateReaderSettings({ customSingleCommand: e.target.value.trim() });
+    refreshHubProvidersUI();
+  });
+  el.querySelector('#stnr-hub-custom-chapter-cmd').addEventListener('change', (e) => {
+    updateReaderSettings({ customChapterCommand: e.target.value.trim() });
     refreshHubProvidersUI();
   });
 
@@ -2528,7 +2599,9 @@ function bindEvents() {
   el.querySelector('#stnr-sel-preset-current').addEventListener('click', () => buildSelectionUnits('current'));
   el.querySelector('#stnr-sel-preset-chapter').addEventListener('click', () => buildSelectionUnits('chapter'));
   el.querySelector('#stnr-img-provider-select').addEventListener('change', (e) => {
-    updateReaderSettings({ activeImageAdapterId: e.target.value });
+    const channel = getCurrentSelectionChannel();
+    if (channel === 'chapter') updateReaderSettings({ chapterImageAdapterId: e.target.value });
+    else updateReaderSettings({ activeImageAdapterId: e.target.value });
     refreshSelectionProviderStatus();
   });
   el.querySelector('#stnr-style-preset-select').addEventListener('change', (e) => {
@@ -2574,6 +2647,7 @@ function bindEvents() {
     const anchorParaIdx = state.selUnits[min]?.paraIdx ?? state.selAnchorIdx;
     const characterIds = Array.from(state.selCharIds);
 
+    const channel = getCurrentSelectionChannel();
     const jobParams = {
       chapterId: ch.chapterId,
       chapterIndex: state.selChapterIndex,
@@ -2584,14 +2658,17 @@ function bindEvents() {
       characterIds,
       stylePresetId,
       providerId,
+      channel,
+      maxImages: channel === 'chapter' ? 8 : 1,
     };
 
     if (useBg) {
       enqueueBackgroundIllustration(jobParams, {
-        onSuccess: async () => {
+        onSuccess: async (res) => {
           updatePendingBadge();
           await afterIllustrationChanged(ch.chapterId);
-          showToast('后台配图完成，已挂至对应段落');
+          const cnt = res?.count || 1;
+          showToast(cnt > 1 ? `后台整章配图完成，共保存 ${cnt} 张` : '后台配图完成，已挂至对应段落');
         },
         onError: (err) => {
           updatePendingBadge();
@@ -2606,16 +2683,17 @@ function bindEvents() {
 
     const btn = el.querySelector('#stnr-btn-img-generate');
     btn.disabled = true;
-    msgEl.textContent = '正在调用生图插件…';
+    msgEl.textContent = channel === 'chapter' ? '正在调用整章/多图通道…' : '正在调用单图通道…';
     try {
-      await generateChapterIllustration(jobParams, {
+      const res = await generateChapterIllustration(jobParams, {
         onProgress: (info) => {
           msgEl.textContent = `生成进度：${typeof info === 'string' ? info : JSON.stringify(info)}`;
         },
       });
       await afterIllustrationChanged(ch.chapterId);
-      msgEl.textContent = '配图已完成并锚定到对应段落下方。';
-      showToast('配图已生成');
+      const cnt = res?.count || 1;
+      msgEl.textContent = cnt > 1 ? `已保存 ${cnt} 张配图到本章与全书图库。` : '配图已完成并锚定到对应段落下方。';
+      showToast(cnt > 1 ? `已生成 ${cnt} 张配图` : '配图已生成');
     } catch (err) {
       msgEl.textContent = `生成失败：${err?.message || String(err)}`;
     } finally {
@@ -2833,7 +2911,7 @@ function showToast(message) {
 /* -------------------------------------------------------------------------- */
 
 globalThis.STNovelReader = {
-  version: '1.2.2',
+  version: '1.2.3',
   openHub,
   open: openReader,
   close: closeAll,

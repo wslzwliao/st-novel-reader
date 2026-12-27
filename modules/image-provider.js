@@ -1,14 +1,19 @@
 /**
- * st-novel-reader: Generic Multi-Provider Image Extension Adapter & Queue
+ * st-novel-reader: Universal Dual-Channel Image Provider Engine & Queue
  *
- * Design guarantees:
- *  - Not tied to any single image extension. Any extension may register via
- *    `registerAdapter()` / `globalThis.STNovelReader.registerImageProvider()`
- *    or expose a standard `{ generate, getCharacters?, getBackendStatus? }` API.
- *  - Users explicitly choose which image provider is active (`auto` | `<id>` | `none`).
- *  - Supports multi-select character references, plugin-managed style presets,
- *    and non-blocking background generation.
- *  - Original chapter prose (`message.mes`) is NEVER modified.
+ * Three-layer vendor-agnostic discovery:
+ *  1. JS API providers (`registerImageProvider`, `registerAdapter`, `globalThis.STImageProviders`,
+ *     and silent runtime compatibility probes for existing global APIs exposing `.generate()`).
+ *  2. Auto-discovered SillyTavern slash commands (`SlashCommandParser.commands`) related to image gen.
+ *  3. Custom slash command templates (`custom:single` / `custom:chapter`) with full command list hints.
+ *
+ * Dual-channel routing:
+ *  - `single` channel: double-click / native text bubble / current screen / context / single paragraph.
+ *    Saves 1 image anchored under the selected paragraph and applies plugin style presets cleanly.
+ *  - `chapter` channel: full-chapter generation (`全章`), supports multi-image return arrays / multiple
+ *    URLs / multiple newly appended chat images and saves every returned image into the chapter gallery.
+ *
+ * Original chapter prose (`message.mes`) is NEVER modified.
  */
 
 import { emit, getRawAdapters, registerAdapter } from './integrations.js';
@@ -26,15 +31,292 @@ const registeredProviders = new Map();
 const backgroundQueue = [];
 let queueRunning = false;
 
+const IMAGE_CMD_NAME_RE =
+  /^(sd|draw|image|img|imagine|genimg|gen_?img|t2i|txt2img|paint|illustrate|pic|photo|art|render)$/i;
+const IMAGE_CMD_HELP_RE =
+  /(生图|画图|出图|文生图|插画|绘图|generate\s+(an?\s+)?image|image\s+generation|stable\s*diffusion|comfyui|txt2img)/i;
+
+/* -------------------------------------------------------------------------- */
+/* Multi-Image URL / DataURL Extractor                                        */
+/* -------------------------------------------------------------------------- */
+
+function isLikelyImageUrl(str) {
+  const s = String(str || '').trim();
+  if (!s) return false;
+  if (/^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(s)) return true;
+  if (/^blob:/i.test(s)) return true;
+  if (/^https?:\/\/[^\s"'<>]+\.(png|jpe?g|webp|gif|avif)(\?[^\s"'<>]*)?$/i.test(s)) return true;
+  if (/^\/(user\/images|img|images|thumbnail|data)\/[^\s"'<>]+$/i.test(s)) return true;
+  return false;
+}
+
 /**
- * Normalize an external global API object into a standard provider descriptor.
+ * Extract ALL unique valid image URLs / data URLs from any JS result, string pipe,
+ * markdown image, HTML <img> tag, or JSON array payload.
  */
+export function extractImageUrlsFromAny(input) {
+  const found = [];
+  const seen = new Set();
+
+  const push = (candidate) => {
+    const clean = String(candidate || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    found.push(clean);
+  };
+
+  const scanString = (text) => {
+    const str = String(text || '').trim();
+    if (!str) return;
+
+    if (isLikelyImageUrl(str)) {
+      push(str);
+      return;
+    }
+
+    // Try JSON array / object string
+    if (str.startsWith('[') || str.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(str);
+        walk(parsed);
+        if (found.length) return;
+      } catch {
+        // Fall through to regex extraction
+      }
+    }
+
+    // HTML <img src="...">
+    for (const m of str.matchAll(/<img[^>]+src=["']([^"']+)["']/gi)) {
+      if (isLikelyImageUrl(m[1]) || /^https?:\/\//i.test(m[1])) push(m[1]);
+    }
+    // Markdown ![alt](url)
+    for (const m of str.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)) {
+      if (isLikelyImageUrl(m[1]) || /^https?:\/\//i.test(m[1])) push(m[1]);
+    }
+    // Embedded data:image URIs
+    for (const m of str.matchAll(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g)) {
+      push(m[0]);
+    }
+    // Standalone image URLs or ST relative image paths
+    for (const m of str.matchAll(/(https?:\/\/[^\s"'<>)]+\.(?:png|jpe?g|webp|gif|avif)(?:\?[^\s"'<>)]*)?|\/(?:user\/images|img|images|thumbnail)\/[^\s"'<>)]+)/gi)) {
+      push(m[1]);
+    }
+  };
+
+  const walk = (val, depth = 0) => {
+    if (!val || depth > 4) return;
+    if (typeof val === 'string') {
+      scanString(val);
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) walk(item, depth + 1);
+      return;
+    }
+    if (typeof val === 'object') {
+      const arrayKeys = ['images', 'urls', 'dataUrls', 'results', 'outputs', 'media'];
+      for (const k of arrayKeys) {
+        if (Array.isArray(val[k])) walk(val[k], depth + 1);
+      }
+      const singleKeys = ['dataUrl', 'image', 'url', 'src', 'img', 'pipe'];
+      for (const k of singleKeys) {
+        if (val[k]) walk(val[k], depth + 1);
+      }
+      if (val.result && typeof val.result === 'object') {
+        walk(val.result, depth + 1);
+      }
+    }
+  };
+
+  walk(input);
+  return found;
+}
+
+/* -------------------------------------------------------------------------- */
+/* SillyTavern Slash Command Discovery & Execution                            */
+/* -------------------------------------------------------------------------- */
+
+function getSlashCommandRegistry(ctx = getSTContext()) {
+  const parser = ctx?.SlashCommandParser || globalThis.SlashCommandParser;
+  const raw = parser?.commands;
+  if (!raw) return [];
+  const entries = [];
+  if (raw instanceof Map) {
+    for (const [name, def] of raw.entries()) {
+      entries.push({ name: String(name || ''), help: String(def?.helpString || def?.description || '') });
+    }
+  } else if (typeof raw === 'object') {
+    for (const [name, def] of Object.entries(raw)) {
+      entries.push({ name: String(name || ''), help: String(def?.helpString || def?.description || '') });
+    }
+  }
+  return entries
+    .filter((e) => e.name.trim().length > 0)
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Return ALL registered SillyTavern slash commands (used for custom command autocomplete).
+ */
+export function listAllSlashCommands(ctx = getSTContext()) {
+  return getSlashCommandRegistry(ctx).map((c) => ({
+    name: c.name,
+    help: c.help.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 80),
+  }));
+}
+
+function extractChatImages(ctx) {
+  const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+  const urls = new Set();
+  for (const msg of chat) {
+    if (!msg) continue;
+    if (msg.extra?.image) urls.add(String(msg.extra.image));
+    if (Array.isArray(msg.extra?.image_swipes)) {
+      for (const s of msg.extra.image_swipes) if (s) urls.add(String(s));
+    }
+    if (Array.isArray(msg.extra?.media)) {
+      for (const m of msg.extra.media) {
+        if (typeof m === 'string') urls.add(m);
+        else if (m?.url) urls.add(String(m.url));
+      }
+    }
+    if (typeof msg.mes === 'string' && (msg.mes.includes('<img') || msg.mes.includes('!['))) {
+      for (const u of extractImageUrlsFromAny(msg.mes)) urls.add(u);
+    }
+  }
+  return urls;
+}
+
+function buildSlashCommandText(template, prompt) {
+  const tpl = String(template || '').trim();
+  if (!tpl) {
+    throw new Error('请先在「书架 → 设置」中填写自定义斜杠命令模板（例如：/sd {{prompt}}）。');
+  }
+  const normalized = tpl.startsWith('/') ? tpl : `/${tpl}`;
+  const cleanPrompt = String(prompt || '').replace(/\r?\n/g, ' ').trim();
+  if (normalized.includes('{{prompt}}')) {
+    return normalized.replaceAll('{{prompt}}', cleanPrompt);
+  }
+  return `${normalized} ${cleanPrompt}`.trim();
+}
+
+async function runSlashCommandProvider(commandTemplate, prompt, ctx = getSTContext()) {
+  if (!ctx) throw new Error('当前不在 SillyTavern 环境中，无法执行斜杠命令。');
+  const cmdText = buildSlashCommandText(commandTemplate, prompt);
+  const beforeImgs = extractChatImages(ctx);
+
+  let execResult = null;
+  if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
+    execResult = await ctx.executeSlashCommandsWithOptions(cmdText, {
+      handleParserErrors: true,
+      handleExecutionErrors: true,
+      showOutput: false,
+    });
+  } else if (typeof ctx.executeSlashCommands === 'function') {
+    execResult = await ctx.executeSlashCommands(cmdText);
+  } else {
+    throw new Error('当前 SillyTavern 版本未提供 executeSlashCommands 接口。');
+  }
+
+  if (execResult?.isError) {
+    throw new Error(execResult.errorMessage || `命令执行失败：${cmdText}`);
+  }
+
+  // 1) Try direct pipe/return value first
+  const direct = extractImageUrlsFromAny(execResult?.pipe ?? execResult);
+  if (direct.length > 0) {
+    return { images: direct, backend: 'slash', command: cmdText };
+  }
+
+  // 2) Fallback: check newly appended images in SillyTavern chat (some extensions post to chat)
+  await new Promise((r) => setTimeout(r, 150));
+  const afterImgs = extractChatImages(ctx);
+  const freshImgs = [];
+  for (const url of afterImgs) {
+    if (!beforeImgs.has(url)) freshImgs.push(url);
+  }
+  if (freshImgs.length > 0) {
+    return { images: freshImgs, backend: 'slash-chat', command: cmdText };
+  }
+
+  throw new Error(`命令 ${cmdText.split(/\s+/)[0]} 已执行，但未检测到返回的图片。请确认该命令会输出图片地址或在聊天中插入图片。`);
+}
+
+function wrapSlashCommandProvider(cmdName, help = '') {
+  const cleanHelp = help.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  return {
+    id: `slash:${cmdName}`,
+    name: `命令 /${cmdName}`,
+    kind: 'slash',
+    version: 'slash',
+    help: cleanHelp,
+    capabilities: ['illustration', 'multi'],
+    isAvailable: (ctx = getSTContext()) => {
+      if (!ctx) return false;
+      return typeof ctx.executeSlashCommandsWithOptions === 'function' || typeof ctx.executeSlashCommands === 'function';
+    },
+    async getStatus() {
+      return {
+        available: true,
+        ready: true,
+        backend: 'slash',
+        label: cleanHelp ? `斜杠命令 /${cmdName} · ${cleanHelp}` : `斜杠命令 /${cmdName}`,
+      };
+    },
+    async getCharacters() {
+      return [];
+    },
+    async generate(options, _callbacks, ctx = getSTContext()) {
+      return runSlashCommandProvider(`/${cmdName} {{prompt}}`, options.prompt, ctx);
+    },
+  };
+}
+
+function wrapCustomSlashProvider(channel, ctx = getSTContext()) {
+  const isChapter = channel === 'chapter';
+  const id = isChapter ? 'custom:chapter' : 'custom:single';
+  const label = isChapter ? '自定义整章/多图命令' : '自定义单图命令';
+  return {
+    id,
+    name: label,
+    kind: 'custom-slash',
+    version: 'custom',
+    capabilities: ['illustration', ...(isChapter ? ['multi'] : [])],
+    isAvailable: (c = ctx) => {
+      const s = ensureExtensionSettings(c).reader;
+      const tpl = isChapter ? s.customChapterCommand : s.customSingleCommand;
+      return Boolean(String(tpl || '').trim());
+    },
+    async getStatus(c = ctx) {
+      const s = ensureExtensionSettings(c).reader;
+      const tpl = String((isChapter ? s.customChapterCommand : s.customSingleCommand) || '').trim();
+      if (!tpl) {
+        return { available: false, ready: false, backend: 'custom-slash', label: '未填写自定义斜杠命令模板' };
+      }
+      return { available: true, ready: true, backend: 'custom-slash', label: `自定义命令：${tpl}` };
+    },
+    async getCharacters() {
+      return [];
+    },
+    async generate(options, _callbacks, c = ctx) {
+      const s = ensureExtensionSettings(c).reader;
+      const tpl = isChapter ? s.customChapterCommand : s.customSingleCommand;
+      return runSlashCommandProvider(tpl, options.prompt, c);
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Layer 1: JS API Provider Wrapper & Discovery                               */
+/* -------------------------------------------------------------------------- */
+
 function wrapGlobalApi(id, displayName, api) {
   return {
     id,
     name: api.displayName || api.name || displayName,
+    kind: 'js-api',
     version: api.version || 'api-v1',
-    capabilities: ['illustration', ...(typeof api.getCharacters === 'function' ? ['characters'] : [])],
+    capabilities: ['illustration', 'multi', ...(typeof api.getCharacters === 'function' ? ['characters'] : [])],
     isAvailable: () => typeof api?.generate === 'function',
     async getStatus() {
       if (typeof api.getBackendStatus !== 'function') {
@@ -83,27 +365,23 @@ function wrapGlobalApi(id, displayName, api) {
   };
 }
 
-/**
- * Silently discover compatible image extensions registered on `globalThis`
- * or via `modules/integrations.js`, without hardcoding any vendor UI brand.
- */
-function discoverExternalProviders() {
+function discoverExternalProviders(ctx = getSTContext()) {
   const discovered = [];
 
-  // 1) Explicitly registered via registerImageProvider()
+  // Layer 1a) Explicitly registered via registerImageProvider()
   for (const p of registeredProviders.values()) {
-    discovered.push(p);
+    discovered.push({ kind: 'js-api', ...p });
   }
 
-  // 2) Explicitly registered via integrations.registerAdapter() with generate()
+  // Layer 1b) Explicitly registered via integrations.registerAdapter() with generate()
   for (const raw of getRawAdapters()) {
     if (discovered.some((p) => p.id === raw.id)) continue;
     if (typeof raw.generate === 'function') {
-      discovered.push(raw);
+      discovered.push({ kind: 'js-api', ...raw });
     }
   }
 
-  // 3) Auto-detect compatible global image APIs (standard contract)
+  // Layer 1c) Generic global array contract
   const genericList = Array.isArray(globalThis.STImageProviders)
     ? globalThis.STImageProviders
     : [];
@@ -117,7 +395,7 @@ function discoverExternalProviders() {
     }
   }
 
-  // 4) Silent compatibility probe for existing community global image APIs
+  // Layer 1d) Silent compatibility probe for existing community global image APIs
   const compatCandidates = [
     ['community-image-api-1', 'STBaiBaiImage', '兼容生图扩展'],
     ['community-image-api-2', 'STImageGen', '通用生图扩展'],
@@ -132,11 +410,26 @@ function discoverExternalProviders() {
     }
   }
 
+  // Layer 2) Auto-discovered image-related SillyTavern slash commands
+  const slashEntries = getSlashCommandRegistry(ctx);
+  for (const entry of slashEntries) {
+    if (IMAGE_CMD_NAME_RE.test(entry.name) || IMAGE_CMD_HELP_RE.test(entry.help)) {
+      const id = `slash:${entry.name}`;
+      if (!discovered.some((p) => p.id === id)) {
+        discovered.push(wrapSlashCommandProvider(entry.name, entry.help));
+      }
+    }
+  }
+
+  // Layer 3) Always include custom slash command channels
+  discovered.push(wrapCustomSlashProvider('single', ctx));
+  discovered.push(wrapCustomSlashProvider('chapter', ctx));
+
   return discovered;
 }
 
 /**
- * Register a custom image generation provider cleanly.
+ * Register a custom JS image generation provider.
  */
 export function registerImageProvider(provider) {
   if (!provider || typeof provider !== 'object') {
@@ -149,8 +442,9 @@ export function registerImageProvider(provider) {
   const normalized =
     typeof provider.getStatus === 'function' && typeof provider.getCharacters === 'function'
       ? {
+          kind: 'js-api',
           isAvailable: () => true,
-          capabilities: ['illustration', 'characters'],
+          capabilities: ['illustration', 'characters', 'multi'],
           ...provider,
         }
       : wrapGlobalApi(id, provider.name || id, provider);
@@ -166,105 +460,130 @@ export function registerImageProvider(provider) {
 }
 
 /**
- * List all discovered/registered image providers for the user settings dropdown.
+ * List all discovered/registered image providers (JS API + slash commands + custom templates).
  */
-export function getAvailableImageProviders() {
-  return discoverExternalProviders().map((p) => ({
+export function getAvailableImageProviders(ctx = getSTContext()) {
+  return discoverExternalProviders(ctx).map((p) => ({
     id: p.id,
     name: p.name || p.id,
+    kind: p.kind || 'js-api',
     version: p.version || '1.0',
-    available: typeof p.isAvailable === 'function' ? Boolean(p.isAvailable()) : true,
+    available: typeof p.isAvailable === 'function' ? Boolean(p.isAvailable(ctx)) : true,
   }));
 }
 
 /**
- * Resolve which provider is currently active based on user preference.
- * preferredId: 'auto' | 'none' | '<providerId>'
+ * Summary counts for Hub settings display.
  */
-export function resolveActiveImageProvider(preferredId = null, ctx = getSTContext()) {
-  const settings = ensureExtensionSettings(ctx);
-  const pref = preferredId ?? settings.reader.activeImageAdapterId ?? 'auto';
-  if (pref === 'none') return null;
-
-  const providers = discoverExternalProviders().filter((p) =>
-    typeof p.isAvailable === 'function' ? Boolean(p.isAvailable()) : true,
-  );
-  if (!providers.length) return null;
-
-  if (pref && pref !== 'auto') {
-    return providers.find((p) => p.id === pref) || null;
-  }
-  return providers[0] || null;
+export function getProviderInventory(ctx = getSTContext()) {
+  const list = getAvailableImageProviders(ctx);
+  return {
+    jsCount: list.filter((p) => p.kind === 'js-api' && p.available).length,
+    slashCount: list.filter((p) => p.kind === 'slash').length,
+    allSlashCommands: listAllSlashCommands(ctx),
+    providers: list,
+  };
 }
 
 /**
- * Fetch status for the active (or specified) image provider.
+ * Resolve the active provider for a given channel ('single' | 'chapter').
  */
-export async function getActiveProviderStatus(preferredId = null, ctx = getSTContext()) {
-  const settings = ensureExtensionSettings(ctx);
-  const pref = preferredId ?? settings.reader.activeImageAdapterId ?? 'auto';
+export function resolveActiveImageProvider(preferredId = null, ctx = getSTContext(), channel = 'single') {
+  const settings = ensureExtensionSettings(ctx).reader;
+  let pref = preferredId;
+  if (!pref) {
+    pref =
+      channel === 'chapter'
+        ? settings.chapterImageAdapterId || 'same'
+        : settings.activeImageAdapterId || 'auto';
+  }
+  if (pref === 'same') {
+    pref = settings.activeImageAdapterId || 'auto';
+  }
+  if (pref === 'none') return null;
+
+  const all = discoverExternalProviders(ctx);
+  const available = all.filter((p) => (typeof p.isAvailable === 'function' ? Boolean(p.isAvailable(ctx)) : true));
+  if (!available.length) return null;
+
+  if (pref && pref !== 'auto') {
+    return available.find((p) => p.id === pref) || null;
+  }
+  // Auto prefers native JS API providers first, then discovered slash commands
+  return available.find((p) => p.kind === 'js-api') || available.find((p) => p.kind === 'slash') || available[0] || null;
+}
+
+/**
+ * Fetch status for the active (or specified) provider in a channel.
+ */
+export async function getActiveProviderStatus(preferredId = null, ctx = getSTContext(), channel = 'single') {
+  const settings = ensureExtensionSettings(ctx).reader;
+  let pref = preferredId;
+  if (!pref) {
+    pref =
+      channel === 'chapter'
+        ? settings.chapterImageAdapterId || 'same'
+        : settings.activeImageAdapterId || 'auto';
+  }
+  if (pref === 'same') {
+    pref = settings.activeImageAdapterId || 'auto';
+  }
   if (pref === 'none') {
-    return { available: false, ready: false, providerId: 'none', providerName: '已禁用', label: '已在设置中禁用生图插件' };
+    return { available: false, ready: false, providerId: 'none', providerName: '已禁用', label: '已在设置中禁用此通道' };
   }
 
-  const provider = resolveActiveImageProvider(pref, ctx);
+  const provider = resolveActiveImageProvider(pref, ctx, channel);
   if (!provider) {
-    return {
-      available: false,
-      ready: false,
-      providerId: null,
-      providerName: null,
-      label: pref === 'auto' ? '未检测到可用的外部生图插件' : `所选插件「${pref}」当前不可用`,
-    };
-  }
-
-  if (typeof provider.getStatus !== 'function') {
-    return {
-      available: true,
-      ready: true,
-      providerId: provider.id,
-      providerName: provider.name,
-      label: `${provider.name}：已就绪`,
-    };
+    const label =
+      pref === 'custom:single' || pref === 'custom:chapter'
+        ? '请先在书架设置填写自定义斜杠命令'
+        : pref && pref !== 'auto'
+          ? '所选生图插件当前不可用'
+          : '未检测到可用生图插件（可选自定义斜杠命令）';
+    return { available: false, ready: false, providerId: pref, providerName: '未连接', label };
   }
 
   try {
-    const status = await provider.getStatus();
+    const status =
+      typeof provider.getStatus === 'function'
+        ? await provider.getStatus(ctx)
+        : { available: true, ready: true, label: '已就绪' };
     return {
-      available: Boolean(status?.available ?? true),
-      ready: Boolean(status?.ready ?? true),
+      ...status,
+      available: true,
       providerId: provider.id,
-      providerName: provider.name,
-      label: `${provider.name}：${status?.label || '已就绪'}`,
-      raw: status,
+      providerName: provider.name || provider.id,
+      kind: provider.kind || 'js-api',
+      label: status.label || `${provider.name || provider.id} 已就绪`,
     };
   } catch (err) {
     return {
       available: true,
       ready: false,
       providerId: provider.id,
-      providerName: provider.name,
-      label: `${provider.name}：状态读取失败（${err?.message || String(err)}）`,
+      providerName: provider.name || provider.id,
+      kind: provider.kind || 'js-api',
+      label: `状态读取失败：${err?.message || String(err)}`,
     };
   }
 }
 
 /**
- * Fetch character reference list from the active image provider.
+ * Fetch selectable character references from the active provider (JS API providers only).
  */
-export async function getActiveProviderCharacters(preferredId = null, ctx = getSTContext()) {
-  const provider = resolveActiveImageProvider(preferredId, ctx);
+export async function getActiveProviderCharacters(preferredId = null, ctx = getSTContext(), channel = 'single') {
+  const provider = resolveActiveImageProvider(preferredId, ctx, channel);
   if (!provider || typeof provider.getCharacters !== 'function') return [];
   try {
-    const list = await provider.getCharacters();
-    return Array.isArray(list) ? list : [];
+    const chars = await provider.getCharacters(ctx);
+    return Array.isArray(chars) ? chars : [];
   } catch {
     return [];
   }
 }
 
 /**
- * Merge a plugin style preset suffix onto a raw scene prompt cleanly.
+ * Merge a plugin-managed style preset suffix onto a raw scene prompt cleanly.
  */
 export function applyStylePresetToPrompt(prompt, stylePresetId, ctx = getSTContext()) {
   const base = String(prompt || '').trim();
@@ -276,8 +595,8 @@ export function applyStylePresetToPrompt(prompt, stylePresetId, ctx = getSTConte
 }
 
 /**
- * Generate a chapter/paragraph illustration via the currently selected provider
- * and persist the image in IndexedDB + isolated chapter metadata.
+ * Generate one illustration (`channel: 'single'`) or a multi-image batch (`channel: 'chapter'`)
+ * and persist all returned images in IndexedDB + isolated chapter metadata.
  */
 export async function generateChapterIllustration(
   {
@@ -291,15 +610,19 @@ export async function generateChapterIllustration(
     characterIds = [],
     stylePresetId = null,
     providerId = null,
+    channel = 'single',
+    maxImages = null,
     aspectRatio = '4:3',
     extraOptions = {},
   },
   callbacks = {},
   ctx = getSTContext(),
 ) {
-  const provider = resolveActiveImageProvider(providerId, ctx);
+  const safeChannel = channel === 'chapter' ? 'chapter' : 'single';
+  const limit = Math.max(1, Number(maxImages) || (safeChannel === 'chapter' ? 8 : 1));
+  const provider = resolveActiveImageProvider(providerId, ctx, safeChannel);
   if (!provider) {
-    throw new Error('当前没有可用的生图插件。请先在「设置 → 生图插件」中选择可用扩展。');
+    throw new Error('当前通道没有可用的生图插件。请先在「书架 → 设置」选择插件或填写自定义斜杠命令。');
   }
   if (!chapterId) {
     throw new Error('缺少章节 ID，无法关联配图。');
@@ -315,58 +638,73 @@ export async function generateChapterIllustration(
     negativePrompt: String(negativePrompt || '').trim(),
     characterIds: Array.isArray(characterIds) ? characterIds.filter(Boolean) : [],
     aspectRatio,
+    channel: safeChannel,
+    maxImages: limit,
     source: 'st-novel-reader',
-    meta: { chapterId, chapterIndex, chapterTitle, paragraphIndex },
+    meta: { chapterId, chapterIndex, chapterTitle, paragraphIndex, channel: safeChannel },
     ...extraOptions,
   };
 
-  const result = await provider.generate(options, {
-    onProgress: (info) => callbacks.onProgress?.(info),
-    onStatus: (info) => callbacks.onStatus?.(info),
-    onError: (err) => callbacks.onError?.(err),
-  });
+  const result = await provider.generate(
+    options,
+    {
+      onProgress: (info) => callbacks.onProgress?.(info),
+      onStatus: (info) => callbacks.onStatus?.(info),
+      onError: (err) => callbacks.onError?.(err),
+    },
+    ctx,
+  );
 
-  const dataUrl =
-    typeof result === 'string'
-      ? result
-      : result?.dataUrl || result?.image || result?.url || result?.result?.dataUrl || null;
-
-  if (!dataUrl || typeof dataUrl !== 'string') {
+  const imageList = extractImageUrlsFromAny(result).slice(0, limit);
+  if (!imageList.length) {
     throw new Error(`${provider.name} 未返回有效的图片数据。`);
   }
 
-  const illustrationId = `ill_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const assetId = `asset_${illustrationId}`;
-  await saveMediaAsset(assetId, dataUrl, {
-    chapterId,
-    chapterTitle,
-    provider: provider.id,
-    prompt: finalPrompt,
-  });
+  const batchId = `batch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const createdAt = new Date().toISOString();
+  const records = [];
 
-  const record = {
-    id: illustrationId,
-    assetId,
-    chapterId,
-    chapterIndex,
-    chapterTitle,
-    paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null,
-    rawSelection: String(rawSelection || prompt).slice(0, 300),
-    prompt: finalPrompt,
-    stylePresetId: stylePresetId && stylePresetId !== 'none' ? stylePresetId : null,
-    characterIds: options.characterIds,
-    provider: provider.id,
-    providerName: provider.name,
-    backendMeta:
-      typeof result === 'object' && result
-        ? {
-            seed: result.seed ?? null,
-            model: result.model ?? null,
-            backend: result.backend ?? null,
-          }
-        : {},
-    createdAt: new Date().toISOString(),
-  };
+  for (let i = 0; i < imageList.length; i++) {
+    const dataUrl = imageList[i];
+    const illustrationId = `ill_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`;
+    const assetId = `asset_${illustrationId}`;
+    await saveMediaAsset(assetId, dataUrl, {
+      chapterId,
+      chapterTitle,
+      provider: provider.id,
+      prompt: finalPrompt,
+      batchId,
+      channel: safeChannel,
+    });
+
+    records.push({
+      id: illustrationId,
+      assetId,
+      batchId,
+      batchIndex: i,
+      batchSize: imageList.length,
+      channel: safeChannel,
+      chapterId,
+      chapterIndex,
+      chapterTitle,
+      paragraphIndex: typeof paragraphIndex === 'number' ? paragraphIndex : null,
+      rawSelection: String(rawSelection || prompt).slice(0, 300),
+      prompt: finalPrompt,
+      stylePresetId: stylePresetId && stylePresetId !== 'none' ? stylePresetId : null,
+      characterIds: options.characterIds,
+      provider: provider.id,
+      providerName: provider.name,
+      backendMeta:
+        typeof result === 'object' && result
+          ? {
+              seed: result.seed ?? null,
+              model: result.model ?? null,
+              backend: result.backend ?? null,
+            }
+          : {},
+      createdAt,
+    });
+  }
 
   const bookMeta = ensureBookMetadata(ctx);
   if (!bookMeta.illustrations || typeof bookMeta.illustrations !== 'object') {
@@ -375,12 +713,20 @@ export async function generateChapterIllustration(
   if (!Array.isArray(bookMeta.illustrations[chapterId])) {
     bookMeta.illustrations[chapterId] = [];
   }
-  bookMeta.illustrations[chapterId].unshift(record);
-  bookMeta.updatedAt = record.createdAt;
+  // Prepend newest batch (keeping order 0..N-1 inside the batch)
+  bookMeta.illustrations[chapterId].unshift(...records);
+  bookMeta.updatedAt = createdAt;
   await saveCurrentChat(ctx);
 
-  emit('illustration:added', { chapterId, illustration: record });
-  return { record, dataUrl };
+  emit('illustration:added', { chapterId, illustration: records[0], records, batchId, channel: safeChannel });
+  return {
+    record: records[0],
+    records,
+    dataUrl: imageList[0],
+    count: records.length,
+    batchId,
+    channel: safeChannel,
+  };
 }
 
 /**

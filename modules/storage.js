@@ -47,7 +47,10 @@ export const DEFAULT_READER_SETTINGS = {
   showIllustrations: true,
   collapseImages: false,
   showEntryButton: true,
-  activeImageAdapterId: 'auto', // 'auto' | '<providerId>' | 'none'
+  activeImageAdapterId: 'auto', // Single-image channel: 'auto' | '<providerId>' | 'slash:<cmd>' | 'custom:single' | 'none'
+  chapterImageAdapterId: 'same', // Chapter/multi-image channel: 'same' | 'auto' | '<providerId>' | 'slash:<cmd>' | 'custom:chapter' | 'none'
+  customSingleCommand: '', // e.g. '/sd {{prompt}}'
+  customChapterCommand: '', // e.g. '/sd {{prompt}}'
   backgroundGenerate: true,
   selectedStylePresetId: 'none',
   defaultCharacterIds: [],

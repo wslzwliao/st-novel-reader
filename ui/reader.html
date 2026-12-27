@@ -9,7 +9,7 @@
         </button>
         <div class="stnr-hub-title-wrap">
           <h1 class="stnr-hub-title">ST Novel Reader</h1>
-          <span class="stnr-hub-ver stnr-num" id="stnr-hub-version">v1.2.2</span>
+          <span class="stnr-hub-ver stnr-num" id="stnr-hub-version">v1.2.3</span>
         </div>
       </div>
 
@@ -71,18 +71,35 @@
         <p class="stnr-cfg-hint">主题、字体、字号、翻页方式、自定义配色等阅读排版设置，请进入小说后轻点屏幕中间 →「阅读设置」调整。</p>
       </section>
 
-      <!-- Generic Image Extension Selector & Defaults -->
+      <!-- Generic Dual-Channel Image Extension Selector & Defaults -->
       <section class="stnr-cfg-card">
         <div class="stnr-cfg-head">
-          <h3 class="stnr-cfg-title">生图插件与默认行为</h3>
+          <h3 class="stnr-cfg-title">生图插件与双通道</h3>
           <button type="button" class="stnr-text-btn" id="stnr-hub-refresh-providers">刷新列表</button>
         </div>
         <div class="stnr-field">
-          <div class="stnr-field-label">当前生效的生图插件</div>
+          <div class="stnr-field-label">单图通道（双击 / 划词 / 当前屏）</div>
           <select id="stnr-hub-provider-select" class="stnr-input">
             <option value="auto">自动选择首个可用插件</option>
           </select>
           <div class="stnr-cfg-hint" id="stnr-hub-provider-status">检测中…</div>
+        </div>
+        <div class="stnr-field">
+          <div class="stnr-field-label">整章 / 多图通道（「全章」生成）</div>
+          <select id="stnr-hub-chapter-provider-select" class="stnr-input">
+            <option value="same">跟随单图通道</option>
+          </select>
+          <div class="stnr-cfg-hint" id="stnr-hub-chapter-provider-status">默认跟随单图通道</div>
+        </div>
+        <div class="stnr-field">
+          <div class="stnr-field-label">自定义单图斜杠命令（可选，支持 {{prompt}}）</div>
+          <input type="text" id="stnr-hub-custom-single-cmd" class="stnr-input" list="stnr-all-slash-cmds" placeholder="例如：/sd {{prompt}}" />
+        </div>
+        <div class="stnr-field">
+          <div class="stnr-field-label">自定义整章 / 多图斜杠命令（可选，支持 {{prompt}}）</div>
+          <input type="text" id="stnr-hub-custom-chapter-cmd" class="stnr-input" list="stnr-all-slash-cmds" placeholder="例如：/sd {{prompt}}" />
+          <div class="stnr-cfg-hint" id="stnr-hub-inventory-hint">会自动扫描原生 JS 插件与酒馆生图斜杠命令。</div>
+          <datalist id="stnr-all-slash-cmds"></datalist>
         </div>
         <div class="stnr-field">
           <div class="stnr-field-label">默认角色参考（可多选，留空则不指定）</div>
@@ -127,7 +144,7 @@
         <div class="stnr-updater-box">
           <div class="stnr-updater-head">
             <span>扩展更新</span>
-            <span class="stnr-num" data-version-label>v1.2.2</span>
+            <span class="stnr-num" data-version-label>v1.2.3</span>
           </div>
           <div class="stnr-updater-actions">
             <button type="button" class="stnr-btn" data-action="check-update">检查更新</button>
@@ -406,6 +423,7 @@
       </div>
 
       <div class="stnr-select-provider-row">
+        <span class="stnr-book-badge" id="stnr-sel-channel-badge">单图通道</span>
         <select id="stnr-img-provider-select" class="stnr-input" aria-label="选择生图插件">
           <option value="auto">自动选择生图插件</option>
         </select>

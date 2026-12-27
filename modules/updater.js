@@ -23,7 +23,7 @@ function detectExtensionFolderName() {
 export const EXTENSION_NAME = detectExtensionFolderName();
 export const REMOTE_MANIFEST_URL =
   'https://raw.githubusercontent.com/wslzwliao/st-novel-reader/main/manifest.json';
-export const FALLBACK_VERSION = '1.2.2';
+export const FALLBACK_VERSION = '1.2.3';
 
 let cachedLocalVersion = null;
 
